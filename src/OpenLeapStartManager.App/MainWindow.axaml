@@ -1,0 +1,15 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:OpenLeapStartManager.App.ViewModels"
+        x:Class="OpenLeapStartManager.App.MainWindow"
+        x:DataType="vm:MainWindowViewModel"
+        Title="Open LeapStart Manager"
+        Width="1040"
+        Height="680">
+    <Grid Margin="24" RowDefinitions="Auto,*">
+        <StackPanel Spacing="6">
+            <TextBlock Text="Open LeapStart Manager" FontSize="24" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding StatusMessage}" Opacity="0.75" />
+        </StackPanel>
+    </Grid>
+</Window>

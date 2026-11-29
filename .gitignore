@@ -1,0 +1,23 @@
+# .NET / Visual Studio / Rider
+bin/
+obj/
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.cache
+TestResults/
+coverage*.xml
+*.trx
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local book archives / encrypted packages & local keys (never commit)
+*.lf2
+*.lf3
+*.lfp
+*.key
