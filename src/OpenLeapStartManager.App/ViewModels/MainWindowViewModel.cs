@@ -1,9 +1,493 @@
+using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using OpenLeapStartManager.Catalog;
+using OpenLeapStartManager.Core.Abstractions;
+using OpenLeapStartManager.Core.Models;
+using OpenLeapStartManager.Core.Services;
+using OpenLeapStartManager.Usb;
 
 namespace OpenLeapStartManager.App.ViewModels;
 
-public partial class MainWindowViewModel : ObservableObject
+public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
 {
-    [ObservableProperty]
-    private string _statusMessage = "No LeapStart device connected. Ready for Phase 2–5 integration.";
+    private readonly HttpClient _httpClient = new();
+    private readonly LocalBookArchive _archive;
+    private readonly CatalogSyncService _catalogSync;
+    private readonly LeapFrogUpdateChecker _updateChecker;
+    private readonly IDeviceTransport _transport;
+    private readonly BatchSyncQueue _queue = new();
+    private readonly BatchExecutionPipeline _pipeline;
+
+    private IReadOnlyList<BookPackage> _allCatalogBooks = [];
+    private CancellationTokenSource? _activeOperationCts;
+
+    public StorageBarViewModel StorageBar { get; } = new();
+
+    public ObservableCollection<BookItemViewModel> DeviceBooks { get; } = [];
+    public ObservableCollection<BookItemViewModel> CompatibleLibraryBooks { get; } = [];
+    public ObservableCollection<BookItemViewModel> ArchiveBooks { get; } = [];
+    public ObservableCollection<ExternalSoftwareComponent> ExternalUpdates { get; } = [];
+    public ObservableCollection<string> DiagnosticLogs { get; } = [];
+
+    public IReadOnlyList<string> FamilyFilterOptions { get; } = ["All", "DELO", "HOLO", "HLO2", "LSSB"];
+
+    [ObservableProperty] private ConnectedDevice? _connectedDevice;
+    [ObservableProperty] private string _statusMessage = "Ready. Connect a LeapStart device or sync your offline library.";
+    [ObservableProperty] private string _deviceBadgeText = "No Device Connected";
+    [ObservableProperty] private string _deviceSubtext = "Plug in a LeapStart via USB and click Connect.";
+    [ObservableProperty] private bool _isConnected;
+    [ObservableProperty] private bool _isBusy;
+    [ObservableProperty] private double _progressFraction;
+    [ObservableProperty] private string _progressLabel = string.Empty;
+    [ObservableProperty] private string _queueSummaryText = "No changes queued.";
+    [ObservableProperty] private bool _canApplyBatch;
+
+    [ObservableProperty] private string _deviceSearchText = string.Empty;
+    [ObservableProperty] private string _librarySearchText = string.Empty;
+    [ObservableProperty] private string _archiveSearchText = string.Empty;
+    [ObservableProperty] private string _selectedArchiveFamilyFilter = "All";
+    [ObservableProperty] private string _archiveStatsText = "0 books in catalog · 0 downloaded offline";
+    [ObservableProperty] private string _updateStatusText = "Click 'Check for Official Updates' to query LeapFrog's version dictionary.";
+
+    public string ArchiveFolderPath => _archive.ArchiveRootPath;
+
+    public MainWindowViewModel(
+        LocalBookArchive? archive = null,
+        IDeviceTransport? transport = null)
+    {
+        _archive = archive ?? new LocalBookArchive();
+        _catalogSync = new CatalogSyncService(_httpClient, _archive);
+        _updateChecker = new LeapFrogUpdateChecker(_httpClient);
+        _transport = transport ?? new LeapStartDeviceTransport(log: AppendLog);
+        _pipeline = new BatchExecutionPipeline(_transport);
+
+        _queue.QueueChanged += (_, _) => RefreshQueueIndicators();
+        StorageBar.Update(null, _queue.Projection);
+        _ = LoadLocalCatalogAsync();
+    }
+
+    partial void OnDeviceSearchTextChanged(string value) => RebuildDeviceAndLibraryLists();
+    partial void OnLibrarySearchTextChanged(string value) => RebuildDeviceAndLibraryLists();
+    partial void OnArchiveSearchTextChanged(string value) => RebuildArchiveList();
+    partial void OnSelectedArchiveFamilyFilterChanged(string value) => RebuildArchiveList();
+
+    [RelayCommand]
+    private async Task LoadLocalCatalogAsync()
+    {
+        try
+        {
+            _allCatalogBooks = await _archive.GetCatalogAsync();
+            RebuildDeviceAndLibraryLists();
+            RebuildArchiveList();
+            UpdateArchiveStats();
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Catalog load error: {ex.Message}");
+        }
+    }
+
+    [RelayCommand]
+    private async Task ConnectDeviceAsync()
+    {
+        if (IsBusy) return;
+        BeginOperation("Connecting to LeapStart device...");
+        try
+        {
+            var ct = _activeOperationCts!.Token;
+            var device = await _transport.ConnectAsync(cancellationToken: ct);
+            var installedIds = await _transport.GetInstalledPackageIdsAsync(ct);
+
+            ConnectedDevice = device;
+            IsConnected = true;
+            DeviceBadgeText = $"{device.ModelName} ({device.Family.ToPackagePrefix()})";
+            DeviceSubtext = $"ID: {device.Id} · Firmware: {(string.IsNullOrWhiteSpace(device.FirmwareVersion) ? "—" : device.FirmwareVersion)} · Locale: {device.Locale}";
+
+            _queue.ResetForDevice(device, installedIds);
+            RebuildDeviceAndLibraryLists();
+            RefreshQueueIndicators();
+
+            StatusMessage = $"Connected to {device.ModelName} ({installedIds.Count} books installed).";
+        }
+        catch (Exception ex)
+        {
+            IsConnected = false;
+            ConnectedDevice = null;
+            DeviceBadgeText = "No Device Connected";
+            DeviceSubtext = "Plug in a LeapStart via USB and click Connect.";
+            StatusMessage = $"Connection failed: {ex.Message}";
+            AppendLog($"Connect failed: {ex.Message}");
+        }
+        finally
+        {
+            EndOperation();
+        }
+    }
+
+    [RelayCommand]
+    private async Task DisconnectDeviceAsync()
+    {
+        if (IsBusy) return;
+        BeginOperation("Disconnecting device...");
+        try
+        {
+            await _transport.DisconnectAsync();
+            IsConnected = false;
+            ConnectedDevice = null;
+            DeviceBadgeText = "No Device Connected";
+            DeviceSubtext = "Plug in a LeapStart via USB and click Connect.";
+            _queue.ResetForDevice(null);
+            RebuildDeviceAndLibraryLists();
+            RefreshQueueIndicators();
+            StatusMessage = "Device disconnected.";
+        }
+        finally
+        {
+            EndOperation();
+        }
+    }
+
+    [RelayCommand]
+    private void ClearQueue()
+    {
+        _queue.ClearQueue();
+        RebuildDeviceAndLibraryLists();
+        RefreshQueueIndicators();
+    }
+
+    [RelayCommand]
+    private async Task ApplyBatchAsync()
+    {
+        if (IsBusy || !_queue.CanApply) return;
+        BeginOperation("Applying batch changes (removals first, then installs)...");
+        try
+        {
+            var ct = _activeOperationCts!.Token;
+            var progress = new Progress<BatchExecutionProgress>(p =>
+            {
+                ProgressFraction = p.OverallFraction;
+                ProgressLabel = $"[{p.CurrentStepIndex}/{p.TotalSteps}] {p.Stage}: {p.CurrentOperation.Package.Title}";
+            });
+
+            var result = await _pipeline.ExecuteAsync(_queue, progress, ct);
+            ConnectedDevice = result.UpdatedDevice;
+            RebuildDeviceAndLibraryLists();
+            RefreshQueueIndicators();
+
+            if (result.Succeeded)
+            {
+                StatusMessage = $"Batch complete: {result.CompletedOperations.Count} operation(s) applied and verified.";
+            }
+            else if (result.WasCancelled)
+            {
+                StatusMessage = $"Batch cancelled after {result.CompletedOperations.Count} operation(s). Inventory refreshed.";
+            }
+            else
+            {
+                StatusMessage = $"Batch finished with {result.FailedOperations.Count} error(s). Check diagnostic log.";
+                foreach (var fail in result.FailedOperations)
+                    AppendLog($"Failed {fail.Operation.Kind} {fail.Operation.PackageId}: {fail.ErrorMessage}");
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Batch failed: {ex.Message}";
+            AppendLog($"Batch error: {ex.Message}");
+        }
+        finally
+        {
+            EndOperation();
+        }
+    }
+
+    [RelayCommand]
+    private async Task SyncCatalogAndCoversAsync()
+    {
+        if (IsBusy) return;
+        BeginOperation("Syncing LeapFrog catalogs and cover images...");
+        try
+        {
+            var ct = _activeOperationCts!.Token;
+            var catProgress = new Progress<CatalogSyncProgress>(p =>
+            {
+                ProgressFraction = p.TotalItems > 0 ? (double)p.CompletedItems / p.TotalItems * 0.5 : 0;
+                ProgressLabel = p.Message;
+            });
+
+            var synced = await _catalogSync.SyncCatalogsAsync(progress: catProgress, cancellationToken: ct);
+
+            var coverProgress = new Progress<CatalogSyncProgress>(p =>
+            {
+                ProgressFraction = 0.5 + (p.TotalItems > 0 ? (double)p.CompletedItems / p.TotalItems * 0.5 : 0.5);
+                ProgressLabel = p.Message;
+            });
+
+            var covers = await _catalogSync.DownloadMissingCoversAsync(progress: coverProgress, cancellationToken: ct);
+            await LoadLocalCatalogAsync();
+            StatusMessage = $"Catalog sync complete: {synced} books indexed, {covers} cover set(s) downloaded.";
+        }
+        catch (OperationCanceledException)
+        {
+            StatusMessage = "Catalog sync cancelled.";
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Catalog sync failed: {ex.Message}";
+            AppendLog($"Catalog sync error: {ex.Message}");
+        }
+        finally
+        {
+            EndOperation();
+        }
+    }
+
+    [RelayCommand]
+    private async Task ImportLeapFrogCacheAsync()
+    {
+        if (IsBusy) return;
+        BeginOperation("Importing cached books from LeapFrog Connect 2...");
+        try
+        {
+            var ct = _activeOperationCts!.Token;
+            var imported = await _archive.ImportFromLeapFrogCacheAsync(LeapFrogEndpoints.DefaultWindowsCacheDirectory, ct);
+            await LoadLocalCatalogAsync();
+            StatusMessage = imported > 0
+                ? $"Imported {imported} verified book package(s) from LeapFrog Connect cache."
+                : "No new matching packages found in LeapFrog Connect cache (sync catalog first if empty).";
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Cache import failed: {ex.Message}";
+            AppendLog($"Cache import error: {ex.Message}");
+        }
+        finally
+        {
+            EndOperation();
+        }
+    }
+
+    [RelayCommand]
+    private async Task DownloadAllMissingBooksAsync()
+    {
+        if (IsBusy) return;
+        BeginOperation("Downloading missing .lf2/.lf3 book packages...");
+        try
+        {
+            var ct = _activeOperationCts!.Token;
+            var progress = new Progress<PackageDownloadProgress>(p =>
+            {
+                ProgressFraction = p.TotalPackages > 0 ? (double)p.CompletedPackages / p.TotalPackages : 0;
+                ProgressLabel = $"[{p.CompletedPackages}/{p.TotalPackages}] {p.PackageId}";
+            });
+
+            var summary = await _catalogSync.DownloadMissingPackagesAsync(progress: progress, cancellationToken: ct);
+            await LoadLocalCatalogAsync();
+            StatusMessage = $"Bulk download finished: {summary.Downloaded} downloaded, {summary.Skipped} already local, {summary.Failed} failed.";
+            foreach (var err in summary.Errors.Take(10))
+                AppendLog($"Download error: {err}");
+        }
+        catch (OperationCanceledException)
+        {
+            await LoadLocalCatalogAsync();
+            StatusMessage = "Bulk download cancelled (completed files were saved).";
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Bulk download failed: {ex.Message}";
+            AppendLog($"Bulk download error: {ex.Message}");
+        }
+        finally
+        {
+            EndOperation();
+        }
+    }
+
+    [RelayCommand]
+    private async Task CheckForUpdatesAsync()
+    {
+        if (IsBusy) return;
+        BeginOperation("Checking LeapFrog version dictionary for external updates...");
+        try
+        {
+            var ct = _activeOperationCts!.Token;
+            var components = await _updateChecker.CheckForUpdatesAsync(ct);
+            var latest = LeapFrogUpdateChecker.GetLatestPerComponent(components);
+
+            ExternalUpdates.Clear();
+            foreach (var item in latest)
+                ExternalUpdates.Add(item);
+
+            UpdateStatusText = $"Checked {DateTime.Now:HH:mm:ss}: found {latest.Count} official component(s).";
+            StatusMessage = UpdateStatusText;
+        }
+        catch (Exception ex)
+        {
+            UpdateStatusText = $"Update check failed: {ex.Message}";
+            StatusMessage = UpdateStatusText;
+            AppendLog(UpdateStatusText);
+        }
+        finally
+        {
+            EndOperation();
+        }
+    }
+
+    [RelayCommand]
+    private void CancelActiveOperation()
+    {
+        _activeOperationCts?.Cancel();
+        StatusMessage = "Cancelling current operation...";
+    }
+
+    private void RebuildDeviceAndLibraryLists()
+    {
+        var catalogById = _allCatalogBooks.ToDictionary(b => b.Id, StringComparer.OrdinalIgnoreCase);
+
+        DeviceBooks.Clear();
+        if (ConnectedDevice is not null)
+        {
+            foreach (var id in _queue.InstalledPackageIds.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+            {
+                var pkg = catalogById.TryGetValue(id, out var known)
+                    ? known
+                    : new BookPackage { Id = id, Family = ConnectedDevice.Family, Title = id };
+
+                if (!MatchesSearch(pkg, DeviceSearchText))
+                    continue;
+
+                DeviceBooks.Add(new BookItemViewModel(
+                    pkg,
+                    isInstalledOnDevice: true,
+                    isDevicePaneItem: true,
+                    isSelected: _queue.IsQueuedForRemoval(pkg.Id),
+                    onSelectionChanged: (item, selected) =>
+                    {
+                        try { _queue.SetMarkedForRemoval(item.Package, selected); }
+                        catch (Exception ex) { AppendLog(ex.Message); }
+                    }));
+            }
+        }
+
+        CompatibleLibraryBooks.Clear();
+        var targetFamily = ConnectedDevice?.Family;
+        foreach (var pkg in _allCatalogBooks)
+        {
+            if (targetFamily.HasValue && pkg.Family != targetFamily.Value)
+                continue;
+            if (!MatchesSearch(pkg, LibrarySearchText))
+                continue;
+
+            var installed = _queue.InstalledPackageIds.Contains(pkg.Id);
+            CompatibleLibraryBooks.Add(new BookItemViewModel(
+                pkg,
+                isInstalledOnDevice: installed,
+                isDevicePaneItem: false,
+                isSelected: _queue.IsQueuedForInstall(pkg.Id),
+                onSelectionChanged: (item, selected) =>
+                {
+                    try { _queue.SetMarkedForInstall(item.Package, selected); }
+                    catch (Exception ex) { AppendLog(ex.Message); }
+                }));
+        }
+    }
+
+    private void RebuildArchiveList()
+    {
+        ArchiveBooks.Clear();
+        foreach (var pkg in _allCatalogBooks)
+        {
+            if (SelectedArchiveFamilyFilter != "All" &&
+                !string.Equals(pkg.Family.ToPackagePrefix(), SelectedArchiveFamilyFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!MatchesSearch(pkg, ArchiveSearchText))
+                continue;
+
+            ArchiveBooks.Add(new BookItemViewModel(
+                pkg,
+                isInstalledOnDevice: _queue.InstalledPackageIds.Contains(pkg.Id),
+                isDevicePaneItem: false));
+        }
+    }
+
+    private void UpdateArchiveStats()
+    {
+        var downloaded = _allCatalogBooks.Count(b => b.HasLocalPackage && File.Exists(b.LocalFilePath));
+        ArchiveStatsText = $"{_allCatalogBooks.Count} books in catalog · {downloaded} downloaded offline";
+    }
+
+    private void RefreshQueueIndicators()
+    {
+        var projection = _queue.Projection;
+        StorageBar.Update(ConnectedDevice, projection);
+        CanApplyBatch = !IsBusy && _queue.CanApply;
+
+        if (_queue.TotalQueuedCount == 0)
+        {
+            QueueSummaryText = "No changes queued. Check books to remove or install.";
+        }
+        else
+        {
+            QueueSummaryText =
+                $"Removing {_queue.Removals.Count} (−{BookItemViewModel.FormatBytes(projection.WillFreeBytes)})  ·  " +
+                $"Installing {_queue.Installs.Count} (+{BookItemViewModel.FormatBytes(projection.WillUseBytes)})  ·  " +
+                $"Projected Free: {BookItemViewModel.FormatBytes(projection.ProjectedFreeBytes)}";
+        }
+    }
+
+    private static bool MatchesSearch(BookPackage pkg, string query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return true;
+
+        return pkg.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+               pkg.Id.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+               pkg.Skills.Contains(query, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void BeginOperation(string message)
+    {
+        _activeOperationCts?.Dispose();
+        _activeOperationCts = new CancellationTokenSource();
+        IsBusy = true;
+        CanApplyBatch = false;
+        ProgressFraction = 0;
+        ProgressLabel = message;
+        StatusMessage = message;
+    }
+
+    private void EndOperation()
+    {
+        IsBusy = false;
+        ProgressFraction = 0;
+        ProgressLabel = string.Empty;
+        CanApplyBatch = _queue.CanApply;
+    }
+
+    private void AppendLog(string message)
+    {
+        var line = $"[{DateTime.Now:HH:mm:ss}] {message}";
+        void Add()
+        {
+            if (DiagnosticLogs.Count >= 200)
+                DiagnosticLogs.RemoveAt(0);
+            DiagnosticLogs.Add(line);
+        }
+
+        if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+            Add();
+        else
+            Avalonia.Threading.Dispatcher.UIThread.Post(Add);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _activeOperationCts?.Cancel();
+        _activeOperationCts?.Dispose();
+        await _transport.DisposeAsync();
+        _httpClient.Dispose();
+    }
 }
