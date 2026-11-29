@@ -12,7 +12,12 @@ public static class CatalogJsonParser
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(json);
 
-        using var doc = JsonDocument.Parse(json);
+        var docOptions = new JsonDocumentOptions
+        {
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip
+        };
+        using var doc = JsonDocument.Parse(json, docOptions);
         var root = doc.RootElement;
 
         // Build packageId -> seriesKey lookup from "series.<key>.packages"

@@ -1,0 +1,20 @@
+# Open LeapStart Manager — Linux udev rules for LeapFrog LeapStart devices (VID 0x0F63)
+#
+# Install:
+#   sudo cp packaging/linux/99-leapstart.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger
+#
+# Replug your LeapStart device after installing.
+
+# Original LeapStart (DELO)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0f63", ATTR{idProduct}=="0041", MODE="0666", TAG+="uaccess"
+
+# LeapStart 2020 (DELO)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0f63", ATTR{idProduct}=="0043", MODE="0666", TAG+="uaccess"
+
+# LeapStart 3D / Holo (HOLO)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0f63", ATTR{idProduct}=="0050", MODE="0666", TAG+="uaccess"
+
+# Fallback for other LeapFrog LeapStart models (e.g. HLO2, LSSB)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0f63", MODE="0666", TAG+="uaccess"

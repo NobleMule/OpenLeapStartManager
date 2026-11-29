@@ -1,6 +1,7 @@
 # .NET / Visual Studio / Rider
 bin/
 obj/
+artifacts/
 .vs/
 .idea/
 *.user

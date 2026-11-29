@@ -2,12 +2,36 @@
 
 Cross-platform desktop manager for **LeapFrog LeapStart** devices (Original `LeapStart`, `LeapStart 2020`, `LeapStart 3D / Holo`, etc.), built with **.NET 10**, **C#**, and **Avalonia UI** (Windows first, macOS second, Linux third).
 
-## Goals
-* **Offline-first book preservation:** Download and store all available `.lf2`/`.lf3` book packages, metadata (titles, descriptions, sizes), and cover images locally so devices never depend on LeapFrog's servers staying online.
-* **Reliable direct USB/SCSI transport:** Replace `LeapStart_Plugin.exe` (and its ~110s Windows drive-enumeration/unlock delay and flaky connections) with a direct cross-platform USB Bulk-Only Transport / SCSI + DFTP implementation.
-* **Batch queue & live storage projection:** Mark multiple books on the device for removal and multiple books from the local library for installation, showing exact current space, space freed, space needed, and projected free space before applying.
-* **External software update check:** Optionally check `pcversiondictionary.xml` / `macversiondictionary.xml` for official LeapFrog Connect updates while servers remain active.
+## Features
+* **Offline-first book archive:** Sync LeapFrog's DevManagement catalogs (`DELO`, `HOLO`, `HLO2`, `LSSB`), cache cover PNGs, import existing downloads from LeapFrog Connect 2 (`LFC_Downloads\cache`), and bulk-download missing `.lf3`/`.lf2` packages with SHA-1 and ETag verification.
+* **Direct USB Bulk-Only Transport / SCSI + MSC-DFTP:** Communicates over `libusb-1.0` (`VID_0F63`) using verified SCSI `READ(10)`/`WRITE(10)` FUA on LBAs `0x20` (control) and `0x40` (data), plus vendor Lock/Unlock (`0xC1`/`0xC2`) and background `NOOP` keep-alive.
+* **Batch queue & live storage projection:** Mark multiple books for removal and installation with a segmented storage bar enforcing the `4,247,878`-byte safety margin, always executing removals before installs with post-sync inventory verification.
+* **External software update check:** Queries `pcversiondictionary.xml` / `macversiondictionary.xml` on demand to show official LeapFrog Connect and LeapStart plugin versions.
+
+## Quick Start
+
+```powershell
+# Build & test
+dotnet build OpenLeapStartManager.sln
+dotnet test OpenLeapStartManager.sln
+
+# Run desktop app
+dotnet run --project src/OpenLeapStartManager.App
+```
+
+## Packaging
+
+```powershell
+# Windows / cross-platform publish
+./packaging/publish.ps1 -Runtimes win-x64
+```
+
+```bash
+# macOS (.app bundle) / Linux (includes 99-leapstart.rules)
+./packaging/publish.sh osx-arm64 linux-x64
+```
 
 ## Documentation
 * [Project Plan & Task Breakdown](docs/PLAN.md)
 * [Phase 0 Protocol & Format Specification](docs/phase0_spec.md)
+* [Hardware Verification & Platform Setup Guide](docs/HARDWARE_VERIFICATION.md)

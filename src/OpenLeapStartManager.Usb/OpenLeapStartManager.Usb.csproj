@@ -5,6 +5,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="libusb.runtime" Version="1.0.27" />
     <PackageReference Include="LibUsbDotNet" Version="3.0.224" />
     <PackageReference Include="SharpCompress" Version="0.50.12" />
   </ItemGroup>

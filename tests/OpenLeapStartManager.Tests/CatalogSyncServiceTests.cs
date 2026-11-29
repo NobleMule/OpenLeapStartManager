@@ -62,7 +62,7 @@ public class CatalogSyncServiceTests : IDisposable
                 return resp;
             }
 
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
+            return new HttpResponseMessage(HttpStatusCode.Forbidden);
         });
 
         using var httpClient = new HttpClient(handler);

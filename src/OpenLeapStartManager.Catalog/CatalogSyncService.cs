@@ -288,8 +288,8 @@ public sealed class CatalogSyncService
                     .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                     .ConfigureAwait(false);
 
-                if (response.StatusCode == HttpStatusCode.NotFound)
-                    return (false, true, string.Empty, 0L, "HTTP 404 Not Found");
+                if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Forbidden)
+                    return (false, true, string.Empty, 0L, $"HTTP {(int)response.StatusCode} ({response.StatusCode})");
 
                 response.EnsureSuccessStatusCode();
 
@@ -371,7 +371,7 @@ public sealed class CatalogSyncService
             try
             {
                 using var response = await _httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
-                if (response.StatusCode == HttpStatusCode.NotFound)
+                if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Forbidden)
                     return null;
 
                 response.EnsureSuccessStatusCode();
@@ -402,7 +402,7 @@ public sealed class CatalogSyncService
                     .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                     .ConfigureAwait(false);
 
-                if (response.StatusCode == HttpStatusCode.NotFound)
+                if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Forbidden)
                     return false;
 
                 response.EnsureSuccessStatusCode();

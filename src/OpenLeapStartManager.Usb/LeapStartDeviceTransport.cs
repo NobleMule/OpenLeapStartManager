@@ -32,10 +32,67 @@ public sealed class LeapStartDeviceTransport : IDeviceTransport
         Action<string>? log = null,
         byte[]? aesKey = null)
     {
-        _transportFactory = transportFactory ?? LibUsbBulkOnlyScsiTransport.Open;
-        _discoverer = discoverer ?? LibUsbBulkOnlyScsiTransport.DiscoverLeapStartDevices;
         _log = log;
         _aesKey = aesKey;
+        _transportFactory = transportFactory ?? OpenDefaultTransport;
+        _discoverer = discoverer ?? DiscoverDefaultDevices;
+    }
+
+    private IScsiTransport OpenDefaultTransport(string? deviceId)
+    {
+        Exception? libUsbError = null;
+        try
+        {
+            return LibUsbBulkOnlyScsiTransport.Open(deviceId);
+        }
+        catch (Exception ex)
+        {
+            libUsbError = ex;
+            _log?.Invoke($"USB: LibUsb direct BOT unavailable ({ex.Message})");
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            _log?.Invoke("USB: Falling back to Windows IOCTL_SCSI_PASS_THROUGH_DIRECT...");
+            return WindowsScsiPassThroughTransport.Open(deviceId);
+        }
+
+        throw libUsbError;
+    }
+
+    private IReadOnlyList<UsbDeviceDescriptorInfo> DiscoverDefaultDevices()
+    {
+        var results = new List<UsbDeviceDescriptorInfo>();
+        try
+        {
+            results.AddRange(LibUsbBulkOnlyScsiTransport.DiscoverLeapStartDevices());
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"USB: LibUsb discovery warning ({ex.Message})");
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                foreach (var winDrive in WindowsScsiPassThroughTransport.DiscoverLeapStartDrives())
+                {
+                    if (!results.Any(r =>
+                        !string.IsNullOrWhiteSpace(winDrive.SerialNumber) &&
+                        string.Equals(r.SerialNumber, winDrive.SerialNumber, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        results.Add(winDrive);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"USB: Windows SCSI drive scan warning ({ex.Message})");
+            }
+        }
+
+        return results;
     }
 
     public Task<IReadOnlyList<ConnectedDevice>> DiscoverDevicesAsync(CancellationToken cancellationToken = default)

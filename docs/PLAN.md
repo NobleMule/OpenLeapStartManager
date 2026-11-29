@@ -2,7 +2,7 @@
 
 **Target Stack:** C# / .NET 10 (`10.0.404` verified installed) + Avalonia UI (MVVM)  
 **Platforms:** Windows (primary), macOS (secondary), Linux (tertiary)  
-**Status:** Phases 0–5 **complete**; ready to begin Phase 6 (Cross-Platform Testing & Packaging).
+**Status:** Phases 0–5 **complete**; Phase 6 cross-platform packaging & CI **complete** (physical hardware verification ready via `docs/HARDWARE_VERIFICATION.md`).
 
 ---
 

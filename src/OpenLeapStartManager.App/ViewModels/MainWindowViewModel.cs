@@ -271,20 +271,31 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private async Task DownloadAllMissingBooksAsync()
     {
         if (IsBusy) return;
-        BeginOperation("Downloading missing .lf2/.lf3 book packages...");
+        BeginOperation("Preparing to download missing .lf2/.lf3 book packages...");
         try
         {
             var ct = _activeOperationCts!.Token;
+
+            if (_allCatalogBooks.Count == 0)
+            {
+                StatusMessage = "Local catalog is empty — syncing LeapFrog catalogs first...";
+                var synced = await _catalogSync.SyncCatalogsAsync(cancellationToken: ct);
+                AppendLog($"Auto-synced {synced} catalog book(s) before bulk download.");
+                await LoadLocalCatalogAsync();
+            }
+
             var progress = new Progress<PackageDownloadProgress>(p =>
             {
                 ProgressFraction = p.TotalPackages > 0 ? (double)p.CompletedPackages / p.TotalPackages : 0;
-                ProgressLabel = $"[{p.CompletedPackages}/{p.TotalPackages}] {p.PackageId}";
+                ProgressLabel = p.CurrentBytesTotal is > 0
+                    ? $"[{p.CompletedPackages}/{p.TotalPackages}] {p.PackageId} ({BookItemViewModel.FormatBytes(p.CurrentBytesDownloaded)} / {BookItemViewModel.FormatBytes(p.CurrentBytesTotal.Value)})"
+                    : $"[{p.CompletedPackages}/{p.TotalPackages}] {p.PackageId}";
             });
 
             var summary = await _catalogSync.DownloadMissingPackagesAsync(progress: progress, cancellationToken: ct);
             await LoadLocalCatalogAsync();
             StatusMessage = $"Bulk download finished: {summary.Downloaded} downloaded, {summary.Skipped} already local, {summary.Failed} failed.";
-            foreach (var err in summary.Errors.Take(10))
+            foreach (var err in summary.Errors.Take(20))
                 AppendLog($"Download error: {err}");
         }
         catch (OperationCanceledException)
