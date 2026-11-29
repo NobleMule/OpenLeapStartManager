@@ -2,7 +2,7 @@
 
 **Target Stack:** C# / .NET 10 (`10.0.404` verified installed) + Avalonia UI (MVVM)  
 **Platforms:** Windows (primary), macOS (secondary), Linux (tertiary)  
-**Status:** Phases 0–3 **complete**; ready to begin Phase 4 (Batch Queue & Storage Calculator).
+**Status:** Phases 0–4 **complete**; ready to begin Phase 5 (Avalonia Cross-Platform UI).
 
 ---
 
