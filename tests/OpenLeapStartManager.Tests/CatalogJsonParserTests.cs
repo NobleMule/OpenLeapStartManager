@@ -57,6 +57,45 @@ public class CatalogJsonParserTests
 
         var ltr = Assert.Single(packages, p => p.Id == "DELO-0x0042002B-000000");
         Assert.Equal("LTR1", ltr.SeriesKey);
+        Assert.Equal("Learn to Read Volume 1", ltr.SeriesName);
+    }
+
+    [Fact]
+    public void Parse_RecordsLocaleAndNormalizesCategoryNamesAcrossLanguages()
+    {
+        var french = CatalogJsonParser.Parse(SampleCatalogJson, DeviceFamily.Delo, "fr-ca");
+        var ltr = Assert.Single(french, p => p.Id == "DELO-0x0042002B-000000");
+        Assert.Equal(["fr_CA"], ltr.Locales);
+
+        Assert.Equal("Level 1", CatalogMetadataHelper.GetCategoryDisplayName("level1", "Niveau 1"));
+        Assert.Equal("Learn to Read Volume 2", CatalogMetadataHelper.GetCategoryDisplayName("LTR2", null));
+        Assert.Equal("Other", CatalogMetadataHelper.GetCategoryDisplayName(null, null));
+    }
+
+    [Fact]
+    public void ResolveDefaultLocale_MatchesOsLocaleOrFallsBackToEnglish()
+    {
+        var available = new[] { "fr_CA", "en_US", "en_GB", "es_MX" };
+
+        Assert.Equal("en_GB", CatalogMetadataHelper.ResolveDefaultLocale(available, "en-GB"));
+        Assert.Equal("en_US", CatalogMetadataHelper.ResolveDefaultLocale(available, "en-US"));
+        Assert.Equal("fr_CA", CatalogMetadataHelper.ResolveDefaultLocale(available, "fr-CA"));
+
+        var enPrefixMatch = CatalogMetadataHelper.ResolveDefaultLocale(available, "en-AU");
+        Assert.StartsWith("en_", enPrefixMatch, StringComparison.Ordinal);
+
+        var deFallback = CatalogMetadataHelper.ResolveDefaultLocale(available, "de-DE");
+        Assert.StartsWith("en_", deFallback, StringComparison.Ordinal);
+
+        Assert.Equal("en_GB", CatalogMetadataHelper.ResolveDefaultLocale(["en_GB", "fr_CA"], "de-DE"));
+    }
+
+    [Fact]
+    public void FormatDetailsText_DecodesHtmlBreaksAndEntities()
+    {
+        const string raw = "Explore skills.<br><br>&#8226; Level 1 &amp; Fun<br/>&#8226; Ages 3-5";
+        var formatted = CatalogMetadataHelper.FormatDetailsText(raw);
+        Assert.Equal("Explore skills.\n\n• Level 1 & Fun\n• Ages 3-5", formatted);
     }
 
     [Fact]

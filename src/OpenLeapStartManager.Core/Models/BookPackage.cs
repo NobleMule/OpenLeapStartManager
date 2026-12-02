@@ -28,6 +28,12 @@ public sealed record BookPackage
     /// <summary>Optional catalog series key (e.g. "LTR1", "level1", "sample").</summary>
     public string? SeriesKey { get; init; }
 
+    /// <summary>Friendly series/category name from the catalog (e.g. "Level 1", "Learn to Read Volume 1").</summary>
+    public string? SeriesName { get; init; }
+
+    /// <summary>Distinct LeapFrog catalog locales this package appears in (e.g. ["en_GB"], ["en_US", "en_GB"]).</summary>
+    public IReadOnlyList<string> Locales { get; init; } = [];
+
     /// <summary>Uncompressed / on-device footprint in bytes (used for storage projection).</summary>
     public long DeviceSizeBytes { get; init; }
 

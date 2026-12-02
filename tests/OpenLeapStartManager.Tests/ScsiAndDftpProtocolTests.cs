@@ -364,11 +364,39 @@ public class ScsiAndDftpProtocolTests : IDisposable
         Assert.Null(unknown.BatteryPercent);
     }
 
+    [Fact]
+    public async Task DftpClient_UnlockAsync_HandlesNonThrowingScsiCheckConditionResult()
+    {
+        var logs = new List<string>();
+        var scsi = new FakeScsiTransport(
+            DeviceFamilyExtensions.LeapFrogVendorId,
+            DeviceFamilyExtensions.LeapStart2020ProductId,
+            onExecuteWithStatus: opcode => opcode == 0xC2
+                ? new ScsiCommandResult(
+                    0,
+                    0x02,
+                    0x00,
+                    0x00,
+                    0x00,
+                    "SCSI command 0xC2 returned non-zero status 0x02 (SenseKey=0x00, ASC=0x00, ASCQ=0x00).")
+                : null);
+
+        await using var transport = new LeapStartDeviceTransport(
+            transportFactory: _ => scsi,
+            log: logs.Add);
+        var device = await transport.ConnectAsync();
+
+        Assert.True(transport.IsConnected);
+        Assert.Equal("SN-2020-TEST", device.Id);
+        Assert.Contains(logs, l => l.Contains("Unlock (0xC2) returned status 0x02", StringComparison.Ordinal));
+    }
+
     private sealed class FakeScsiTransport(
         ushort vid,
         ushort pid,
         Action? onUnlock = null,
-        Func<string, (string ControlResponse, byte[]? DataIn)?>? onCommand = null) : IScsiTransport
+        Func<string, (string ControlResponse, byte[]? DataIn)?>? onCommand = null,
+        Func<byte, ScsiCommandResult?>? onExecuteWithStatus = null) : IScsiTransport
     {
         private readonly Queue<string> _controlResponses = new();
         private byte[] _nextDataIn = [];
@@ -383,6 +411,32 @@ public class ScsiAndDftpProtocolTests : IDisposable
         public bool Locked { get; private set; }
         public List<string> CommandsReceived { get; } = [];
         public byte[] LastWrittenDataPayload { get; private set; } = [];
+
+        public async Task<ScsiCommandResult> ExecuteCdbWithStatusAsync(
+            ReadOnlyMemory<byte> cdb,
+            Memory<byte> dataBuffer,
+            ScsiDataDirection direction,
+            TimeSpan? timeout = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (cdb.Length > 0 && onExecuteWithStatus?.Invoke(cdb.Span[0]) is { } customStatus)
+            {
+                if (cdb.Span[0] == 0xC2)
+                    Unlocked = true;
+                return customStatus;
+            }
+
+            try
+            {
+                var transferred = await ExecuteCdbAsync(cdb, dataBuffer, direction, timeout, cancellationToken)
+                    .ConfigureAwait(false);
+                return new ScsiCommandResult(transferred, 0);
+            }
+            catch (ScsiCommandFailedException ex)
+            {
+                return new ScsiCommandResult(0, ex.StatusCode, FailureDetail: ex.Message);
+            }
+        }
 
         public Task<int> ExecuteCdbAsync(
             ReadOnlyMemory<byte> cdb,

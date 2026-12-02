@@ -102,4 +102,82 @@ public class LocalBookArchiveTests : IDisposable
         Assert.NotNull(skippedCorrupt);
         Assert.False(skippedCorrupt.HasLocalPackage);
     }
+
+    [Fact]
+    public async Task HydrateMetadataFromCachedCatalogsAsync_PopulatesLocalesAndSeriesWithoutOverwritingLocalFiles()
+    {
+        var archiveDir = Path.Combine(_tempRoot, "library");
+        var archive = new LocalBookArchive(archiveDir);
+
+        var sharedOld = new BookPackage
+        {
+            Id = "DELO-0x0042001D-000000",
+            Family = DeviceFamily.Delo,
+            Title = "Shared Book",
+            SeriesKey = "level1",
+            DeviceSizeBytes = 7_000_000
+        };
+        var gbOnlyOld = new BookPackage
+        {
+            Id = "DELO-0x00420023-000000",
+            Family = DeviceFamily.Delo,
+            Title = "UK Only Book",
+            SeriesKey = "LTR1",
+            DeviceSizeBytes = 8_000_000
+        };
+        await archive.UpsertCatalogPackagesAsync([sharedOld, gbOnlyOld]);
+
+        var localPkgPath = archive.GetPackageFilePath(DeviceFamily.Delo, sharedOld.Id);
+        Directory.CreateDirectory(Path.GetDirectoryName(localPkgPath)!);
+        await File.WriteAllBytesAsync(localPkgPath, [9, 8, 7, 6]);
+        await archive.RecordLocalPackageAsync(sharedOld.Id, localPkgPath, 4, "feedface01234567");
+
+        Directory.CreateDirectory(archive.CatalogsDirectory);
+        await File.WriteAllTextAsync(
+            archive.GetRawCatalogFilePath(DeviceFamily.Delo, "en_GB"),
+            """
+            {
+              "packages": {
+                "DELO-0x0042001D-000000": { "title": "Shared Book", "size": 7000000 },
+                "DELO-0x00420023-000000": { "title": "UK Only Book", "size": 8000000 }
+              },
+              "series": {
+                "level1": { "name": "Level 1", "packages": ["DELO-0x0042001D-000000"] },
+                "LTR1": { "name": "Learn to Read Volume 1", "packages": ["DELO-0x00420023-000000"] }
+              }
+            }
+            """);
+
+        await File.WriteAllTextAsync(
+            archive.GetRawCatalogFilePath(DeviceFamily.Delo, "en_US"),
+            """
+            {
+              "packages": {
+                "DELO-0x0042001D-000000": { "title": "Shared Book", "size": 7000000 }
+              },
+              "series": {
+                "level1": { "name": "Level 1", "packages": ["DELO-0x0042001D-000000"] }
+              }
+            }
+            """);
+
+        var reloaded = new LocalBookArchive(archiveDir);
+        var updatedCount = await reloaded.HydrateMetadataFromCachedCatalogsAsync();
+        Assert.Equal(2, updatedCount);
+
+        // Verify persisted in index.json and local package path/hash intact
+        var persisted = new LocalBookArchive(archiveDir);
+        var sharedHydrated = await persisted.FindByIdAsync(sharedOld.Id);
+        Assert.NotNull(sharedHydrated);
+        Assert.Equal(["en_GB", "en_US"], sharedHydrated.Locales);
+        Assert.Equal("Level 1", sharedHydrated.SeriesName);
+        Assert.Equal(localPkgPath, sharedHydrated.LocalFilePath);
+        Assert.Equal("feedface01234567", sharedHydrated.Sha1);
+        Assert.Equal(4, sharedHydrated.CompressedSizeBytes);
+
+        var gbHydrated = await persisted.FindByIdAsync(gbOnlyOld.Id);
+        Assert.NotNull(gbHydrated);
+        Assert.Equal(["en_GB"], gbHydrated.Locales);
+        Assert.Equal("Learn to Read Volume 1", gbHydrated.SeriesName);
+    }
 }

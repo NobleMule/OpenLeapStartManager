@@ -22,6 +22,20 @@ public sealed class ScsiCommandFailedException(byte opcode, byte statusCode, str
 }
 
 /// <summary>
+/// Outcome of executing a SCSI Command Descriptor Block without throwing for non-zero SCSI/CSW status bytes.
+/// </summary>
+public readonly record struct ScsiCommandResult(
+    int BytesTransferred,
+    byte ScsiStatus,
+    byte SenseKey = 0,
+    byte Asc = 0,
+    byte Ascq = 0,
+    string? FailureDetail = null)
+{
+    public bool IsSuccess => ScsiStatus == 0;
+}
+
+/// <summary>
 /// Low-level SCSI command transport abstraction (implemented by LibUsb Bulk-Only Transport and testable fakes).
 /// </summary>
 public interface IScsiTransport : IAsyncDisposable
@@ -37,6 +51,25 @@ public interface IScsiTransport : IAsyncDisposable
         ScsiDataDirection direction,
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default);
+
+    async Task<ScsiCommandResult> ExecuteCdbWithStatusAsync(
+        ReadOnlyMemory<byte> cdb,
+        Memory<byte> dataBuffer,
+        ScsiDataDirection direction,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var transferred = await ExecuteCdbAsync(cdb, dataBuffer, direction, timeout, cancellationToken)
+                .ConfigureAwait(false);
+            return new ScsiCommandResult(transferred, 0);
+        }
+        catch (ScsiCommandFailedException ex)
+        {
+            return new ScsiCommandResult(0, ex.StatusCode, FailureDetail: ex.Message);
+        }
+    }
 }
 
 /// <summary>

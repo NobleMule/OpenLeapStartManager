@@ -80,10 +80,26 @@ public sealed class CatalogSyncService
                 var rawPath = _archive.GetRawCatalogFilePath(family, locale);
                 await File.WriteAllTextAsync(rawPath, json, cancellationToken).ConfigureAwait(false);
 
-                foreach (var pkg in CatalogJsonParser.Parse(json, family))
+                foreach (var pkg in CatalogJsonParser.Parse(json, family, locale))
                 {
-                    // Prefer first locale's localized title/details (e.g. en_US), while still adding locale-only books (e.g. en_GB)
-                    allParsed.TryAdd(pkg.Id, pkg);
+                    // Prefer first locale's localized title/details (e.g. en_US), while merging all locales and series metadata.
+                    if (allParsed.TryGetValue(pkg.Id, out var existing))
+                    {
+                        var mergedLocales = existing.Locales
+                            .Concat(pkg.Locales)
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToList();
+                        allParsed[pkg.Id] = existing with
+                        {
+                            SeriesKey = existing.SeriesKey ?? pkg.SeriesKey,
+                            SeriesName = existing.SeriesName ?? pkg.SeriesName,
+                            Locales = mergedLocales
+                        };
+                    }
+                    else
+                    {
+                        allParsed[pkg.Id] = pkg;
+                    }
                 }
             }
 

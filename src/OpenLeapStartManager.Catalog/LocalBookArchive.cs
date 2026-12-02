@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using OpenLeapStartManager.Core.Abstractions;
@@ -121,6 +122,12 @@ public sealed class LocalBookArchive : IBookArchive
                     map[incoming.Id] = incoming with
                     {
                         SeriesKey = incoming.SeriesKey ?? existing.SeriesKey,
+                        SeriesName = !string.IsNullOrWhiteSpace(incoming.SeriesName)
+                            ? incoming.SeriesName
+                            : existing.SeriesName,
+                        Locales = incoming.Locales is { Count: > 0 }
+                            ? incoming.Locales.Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+                            : (existing.Locales ?? []),
                         CompressedSizeBytes = incoming.CompressedSizeBytes > 0
                             ? incoming.CompressedSizeBytes
                             : existing.CompressedSizeBytes,
@@ -396,8 +403,140 @@ public sealed class LocalBookArchive : IBookArchive
         ThumbnailPath = ToRelativeIfUnderRoot(pkg.ThumbnailPath)
     };
 
+    /// <summary>
+    /// Populates missing <see cref="BookPackage.Locales"/> and <see cref="BookPackage.SeriesName"/> entries
+    /// from already-cached catalog JSON files on disk without re-downloading or overwriting local package paths.
+    /// </summary>
+    public async Task<int> HydrateMetadataFromCachedCatalogsAsync(CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var map = await EnsureLoadedAsync(cancellationToken).ConfigureAwait(false);
+            if (map.Count == 0 || !Directory.Exists(CatalogsDirectory))
+                return 0;
+
+            var needsHydration = map.Values.Any(b =>
+                b.Locales.Count == 0 ||
+                (!string.IsNullOrWhiteSpace(b.SeriesKey) && string.IsNullOrWhiteSpace(b.SeriesName)));
+            if (!needsHydration)
+                return 0;
+
+            var localesById = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            var seriesById = new Dictionary<string, (string? Key, string? Name, bool IsEnglish)>(
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (var catalogPath in Directory.EnumerateFiles(CatalogsDirectory, "*.json", SearchOption.TopDirectoryOnly))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (!CatalogMetadataHelper.TryParseCatalogFilename(Path.GetFileName(catalogPath), out var family, out var locale))
+                    continue;
+
+                var json = await File.ReadAllTextAsync(catalogPath, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(json))
+                    continue;
+
+                var isEnglish = locale.StartsWith("en_", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(locale, "en", StringComparison.OrdinalIgnoreCase);
+
+                foreach (var parsed in CatalogJsonParser.Parse(json, family, locale))
+                {
+                    if (!localesById.TryGetValue(parsed.Id, out var set))
+                    {
+                        set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        localesById[parsed.Id] = set;
+                    }
+                    foreach (var l in parsed.Locales)
+                        set.Add(l);
+
+                    if (!string.IsNullOrWhiteSpace(parsed.SeriesKey) || !string.IsNullOrWhiteSpace(parsed.SeriesName))
+                    {
+                        if (!seriesById.TryGetValue(parsed.Id, out var existingSeries) ||
+                            (!existingSeries.IsEnglish && isEnglish) ||
+                            (string.IsNullOrWhiteSpace(existingSeries.Name) && !string.IsNullOrWhiteSpace(parsed.SeriesName)))
+                        {
+                            seriesById[parsed.Id] = (
+                                parsed.SeriesKey ?? existingSeries.Key,
+                                !string.IsNullOrWhiteSpace(parsed.SeriesName) ? parsed.SeriesName : existingSeries.Name,
+                                existingSeries.IsEnglish || isEnglish);
+                        }
+                    }
+                }
+            }
+
+            var updated = 0;
+            foreach (var id in map.Keys.ToList())
+            {
+                var pkg = map[id];
+                var nextSeriesKey = pkg.SeriesKey;
+                var nextSeriesName = pkg.SeriesName;
+                var nextLocales = pkg.Locales;
+                var changed = false;
+
+                if (localesById.TryGetValue(id, out var foundLocales) && foundLocales.Count > 0)
+                {
+                    var merged = pkg.Locales
+                        .Concat(foundLocales)
+                        .Select(CatalogMetadataHelper.NormalizeLocaleCode)
+                        .Where(l => !string.IsNullOrWhiteSpace(l))
+                        .Select(l => l!)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .OrderBy(CatalogMetadataHelper.GetLocaleSortOrder)
+                        .ThenBy(l => l, StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    if (merged.Count != pkg.Locales.Count ||
+                        !merged.SequenceEqual(pkg.Locales, StringComparer.OrdinalIgnoreCase))
+                    {
+                        nextLocales = merged;
+                        changed = true;
+                    }
+                }
+
+                if (seriesById.TryGetValue(id, out var foundSeries))
+                {
+                    if (string.IsNullOrWhiteSpace(nextSeriesKey) && !string.IsNullOrWhiteSpace(foundSeries.Key))
+                    {
+                        nextSeriesKey = foundSeries.Key;
+                        changed = true;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(nextSeriesName) && !string.IsNullOrWhiteSpace(foundSeries.Name))
+                    {
+                        nextSeriesName = foundSeries.Name;
+                        changed = true;
+                    }
+                }
+
+                if (changed)
+                {
+                    map[id] = pkg with
+                    {
+                        SeriesKey = nextSeriesKey,
+                        SeriesName = nextSeriesName,
+                        Locales = nextLocales
+                    };
+                    updated++;
+                }
+            }
+
+            if (updated > 0)
+            {
+                await SaveIndexAsync(map, cancellationToken).ConfigureAwait(false);
+            }
+
+            return updated;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private BookPackage ResolveStoredPaths(BookPackage pkg) => pkg with
     {
+        Locales = pkg.Locales ?? [],
         LocalFilePath = ToAbsoluteIfRelative(pkg.LocalFilePath),
         CoverImagePath = ToAbsoluteIfRelative(pkg.CoverImagePath),
         ThumbnailPath = ToAbsoluteIfRelative(pkg.ThumbnailPath)

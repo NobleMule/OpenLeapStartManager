@@ -8,7 +8,7 @@ namespace OpenLeapStartManager.Catalog;
 /// </summary>
 public static class CatalogJsonParser
 {
-    public static IReadOnlyList<BookPackage> Parse(string json, DeviceFamily defaultFamily)
+    public static IReadOnlyList<BookPackage> Parse(string json, DeviceFamily defaultFamily, string? locale = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(json);
 
@@ -20,14 +20,17 @@ public static class CatalogJsonParser
         using var doc = JsonDocument.Parse(json, docOptions);
         var root = doc.RootElement;
 
-        // Build packageId -> seriesKey lookup from "series.<key>.packages"
-        var seriesByPackageId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // Build packageId -> (seriesKey, seriesName) lookup from "series.<key>"
+        var seriesByPackageId = new Dictionary<string, (string Key, string? Name)>(StringComparer.OrdinalIgnoreCase);
         if (root.TryGetProperty("series", out var seriesElement) && seriesElement.ValueKind == JsonValueKind.Object)
         {
             foreach (var seriesProp in seriesElement.EnumerateObject())
             {
                 if (seriesProp.Value.ValueKind != JsonValueKind.Object)
                     continue;
+
+                var rawSeriesName = GetStringProperty(seriesProp.Value, "name");
+                var seriesName = string.IsNullOrWhiteSpace(rawSeriesName) ? null : rawSeriesName;
 
                 if (seriesProp.Value.TryGetProperty("packages", out var pkgArray) &&
                     pkgArray.ValueKind == JsonValueKind.Array)
@@ -37,12 +40,15 @@ public static class CatalogJsonParser
                         var pkgId = item.GetString();
                         if (!string.IsNullOrWhiteSpace(pkgId) && !seriesByPackageId.ContainsKey(pkgId))
                         {
-                            seriesByPackageId[pkgId] = seriesProp.Name;
+                            seriesByPackageId[pkgId] = (seriesProp.Name, seriesName);
                         }
                     }
                 }
             }
         }
+
+        var normalizedLocale = CatalogMetadataHelper.NormalizeLocaleCode(locale);
+        IReadOnlyList<string> locales = normalizedLocale is not null ? [normalizedLocale] : [];
 
         var results = new List<BookPackage>();
         if (!root.TryGetProperty("packages", out var packagesElement) ||
@@ -71,7 +77,7 @@ public static class CatalogJsonParser
             var version = GetStringProperty(obj, "version");
             var size = GetInt64Property(obj, "size");
 
-            seriesByPackageId.TryGetValue(id, out var seriesKey);
+            seriesByPackageId.TryGetValue(id, out var seriesInfo);
 
             results.Add(new BookPackage
             {
@@ -81,7 +87,9 @@ public static class CatalogJsonParser
                 Skills = skills,
                 Details = details,
                 Version = version,
-                SeriesKey = seriesKey,
+                SeriesKey = seriesInfo.Key,
+                SeriesName = seriesInfo.Name,
+                Locales = locales,
                 DeviceSizeBytes = Math.Max(0L, size)
             });
         }

@@ -22,6 +22,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     private IReadOnlyList<BookPackage> _allCatalogBooks = [];
     private CancellationTokenSource? _activeOperationCts;
+    private bool _localeFiltersInitialized;
+    private bool _suppressFilterRebuild;
 
     public StorageBarViewModel StorageBar { get; } = new();
 
@@ -30,6 +32,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public ObservableCollection<BookItemViewModel> ArchiveBooks { get; } = [];
     public ObservableCollection<ExternalSoftwareComponent> ExternalUpdates { get; } = [];
     public ObservableCollection<string> DiagnosticLogs { get; } = [];
+    public ObservableCollection<string> LibraryCategoryFilterOptions { get; } = [CatalogMetadataHelper.AllCategoriesOption];
+    public ObservableCollection<LocaleFilterOptionViewModel> LibraryLocaleFilters { get; } = [];
 
     public IReadOnlyList<string> FamilyFilterOptions { get; } = ["All", "DELO", "HOLO", "HLO2", "LSSB"];
 
@@ -59,6 +63,14 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private bool _hasBatteryReading;
     [ObservableProperty] private bool _isBatteryLow;
     [ObservableProperty] private string _batteryWarningText = string.Empty;
+    [ObservableProperty] private string _selectedLibraryCategoryFilter = CatalogMetadataHelper.AllCategoriesOption;
+    [ObservableProperty] private string _devicePaneHeaderText = "On Device (check to remove)";
+    [ObservableProperty] private string _libraryPaneHeaderText = "Local Library (check to install)";
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsBookDetailsOpen))]
+    private BookItemViewModel? _selectedDetailsBook;
+
+    public bool IsBookDetailsOpen => SelectedDetailsBook is not null;
 
     public string ArchiveFolderPath => _archive.ArchiveRootPath;
 
@@ -81,15 +93,27 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     partial void OnDeviceSearchTextChanged(string value) => RebuildDeviceAndLibraryLists();
     partial void OnLibrarySearchTextChanged(string value) => RebuildDeviceAndLibraryLists();
+    partial void OnSelectedLibraryCategoryFilterChanged(string value)
+    {
+        if (!_suppressFilterRebuild)
+            RebuildDeviceAndLibraryLists();
+    }
     partial void OnArchiveSearchTextChanged(string value) => RebuildArchiveList();
     partial void OnSelectedArchiveFamilyFilterChanged(string value) => RebuildArchiveList();
+
+    [RelayCommand]
+    private void CloseBookDetails() => SelectedDetailsBook = null;
+
+    private void OpenBookDetails(BookItemViewModel item) => SelectedDetailsBook = item;
 
     [RelayCommand]
     private async Task LoadLocalCatalogAsync()
     {
         try
         {
+            await _archive.HydrateMetadataFromCachedCatalogsAsync();
             _allCatalogBooks = await _archive.GetCatalogAsync();
+            RefreshLibraryFilterOptions();
             RebuildDeviceAndLibraryLists();
             RebuildArchiveList();
             UpdateArchiveStats();
@@ -488,6 +512,74 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         StatusMessage = "Cancelling current operation...";
     }
 
+    private void RefreshLibraryFilterOptions()
+    {
+        _suppressFilterRebuild = true;
+        try
+        {
+            var categories = _allCatalogBooks
+                .Select(b => CatalogMetadataHelper.GetCategoryDisplayName(b.SeriesKey, b.SeriesName))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(CatalogMetadataHelper.GetCategorySortOrder)
+                .ThenBy(c => c, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var previousCategory = SelectedLibraryCategoryFilter;
+            LibraryCategoryFilterOptions.Clear();
+            LibraryCategoryFilterOptions.Add(CatalogMetadataHelper.AllCategoriesOption);
+            foreach (var category in categories)
+                LibraryCategoryFilterOptions.Add(category);
+
+            SelectedLibraryCategoryFilter = LibraryCategoryFilterOptions.Contains(previousCategory)
+                ? previousCategory
+                : CatalogMetadataHelper.AllCategoriesOption;
+
+            var availableLocales = _allCatalogBooks
+                .SelectMany(b => b.Locales)
+                .Select(CatalogMetadataHelper.NormalizeLocaleCode)
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                .Select(l => l!)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(CatalogMetadataHelper.GetLocaleSortOrder)
+                .ThenBy(l => l, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var previouslySelected = LibraryLocaleFilters
+                .Where(f => f.IsSelected)
+                .Select(f => f.Code)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var defaultLocale = !_localeFiltersInitialized && availableLocales.Count > 0
+                ? CatalogMetadataHelper.ResolveDefaultLocale(availableLocales)
+                : null;
+
+            LibraryLocaleFilters.Clear();
+            foreach (var code in availableLocales)
+            {
+                var isSelected = _localeFiltersInitialized
+                    ? previouslySelected.Contains(code)
+                    : string.Equals(code, defaultLocale, StringComparison.OrdinalIgnoreCase);
+
+                LibraryLocaleFilters.Add(new LocaleFilterOptionViewModel(
+                    code,
+                    CatalogMetadataHelper.GetLocaleDisplayName(code),
+                    isSelected,
+                    () =>
+                    {
+                        if (!_suppressFilterRebuild)
+                            RebuildDeviceAndLibraryLists();
+                    }));
+            }
+
+            if (availableLocales.Count > 0)
+                _localeFiltersInitialized = true;
+        }
+        finally
+        {
+            _suppressFilterRebuild = false;
+        }
+    }
+
     private void RebuildDeviceAndLibraryLists()
     {
         var catalogById = _allCatalogBooks.ToDictionary(b => b.Id, StringComparer.OrdinalIgnoreCase);
@@ -495,15 +587,18 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         DeviceBooks.Clear();
         if (ConnectedDevice is not null)
         {
-            foreach (var id in _queue.InstalledPackageIds.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
-            {
-                var pkg = catalogById.TryGetValue(id, out var known)
+            var devicePackages = _queue.InstalledPackageIds
+                .Select(id => catalogById.TryGetValue(id, out var known)
                     ? known
-                    : new BookPackage { Id = id, Family = ConnectedDevice.Family, Title = id };
+                    : new BookPackage { Id = id, Family = ConnectedDevice.Family, Title = id })
+                .Where(pkg => MatchesSearch(pkg, DeviceSearchText))
+                .OrderBy(pkg => CatalogMetadataHelper.GetCategorySortOrder(
+                    CatalogMetadataHelper.GetCategoryDisplayName(pkg.SeriesKey, pkg.SeriesName)))
+                .ThenBy(pkg => pkg.Title, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(pkg => pkg.Id, StringComparer.OrdinalIgnoreCase);
 
-                if (!MatchesSearch(pkg, DeviceSearchText))
-                    continue;
-
+            foreach (var pkg in devicePackages)
+            {
                 DeviceBooks.Add(new BookItemViewModel(
                     pkg,
                     isInstalledOnDevice: true,
@@ -513,31 +608,72 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     {
                         try { _queue.SetMarkedForRemoval(item.Package, selected); }
                         catch (Exception ex) { AppendLog(ex.Message); }
-                    }));
+                    },
+                    onOpenDetails: OpenBookDetails));
             }
+
+            DevicePaneHeaderText = $"On Device ({_queue.InstalledPackageIds.Count} installed · check to remove)";
+        }
+        else
+        {
+            DevicePaneHeaderText = "On Device (check to remove)";
         }
 
         CompatibleLibraryBooks.Clear();
         var targetFamily = ConnectedDevice?.Family;
-        foreach (var pkg in _allCatalogBooks)
-        {
-            if (targetFamily.HasValue && pkg.Family != targetFamily.Value)
-                continue;
-            if (!MatchesSearch(pkg, LibrarySearchText))
-                continue;
+        var hasLocaleFilter = LibraryLocaleFilters.Count > 0;
+        var selectedLocales = LibraryLocaleFilters
+            .Where(l => l.IsSelected)
+            .Select(l => l.Code)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var filterByCategory = !string.IsNullOrWhiteSpace(SelectedLibraryCategoryFilter) &&
+                               !string.Equals(SelectedLibraryCategoryFilter, CatalogMetadataHelper.AllCategoriesOption, StringComparison.OrdinalIgnoreCase);
 
-            var installed = _queue.InstalledPackageIds.Contains(pkg.Id);
+        var libraryPackages = _allCatalogBooks
+            .Where(pkg =>
+            {
+                if (targetFamily.HasValue && pkg.Family != targetFamily.Value)
+                    return false;
+
+                if (_queue.InstalledPackageIds.Contains(pkg.Id))
+                    return false;
+
+                if (filterByCategory)
+                {
+                    var pkgCategory = CatalogMetadataHelper.GetCategoryDisplayName(pkg.SeriesKey, pkg.SeriesName);
+                    if (!string.Equals(pkgCategory, SelectedLibraryCategoryFilter, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+
+                if (hasLocaleFilter)
+                {
+                    if (selectedLocales.Count == 0 || pkg.Locales.Count == 0 || !pkg.Locales.Any(selectedLocales.Contains))
+                        return false;
+                }
+
+                return MatchesSearch(pkg, LibrarySearchText);
+            })
+            .OrderBy(pkg => CatalogMetadataHelper.GetCategorySortOrder(
+                CatalogMetadataHelper.GetCategoryDisplayName(pkg.SeriesKey, pkg.SeriesName)))
+            .ThenBy(pkg => pkg.Title, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(pkg => pkg.Id, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var pkg in libraryPackages)
+        {
             CompatibleLibraryBooks.Add(new BookItemViewModel(
                 pkg,
-                isInstalledOnDevice: installed,
+                isInstalledOnDevice: false,
                 isDevicePaneItem: false,
                 isSelected: _queue.IsQueuedForInstall(pkg.Id),
                 onSelectionChanged: (item, selected) =>
                 {
                     try { _queue.SetMarkedForInstall(item.Package, selected); }
                     catch (Exception ex) { AppendLog(ex.Message); }
-                }));
+                },
+                onOpenDetails: OpenBookDetails));
         }
+
+        LibraryPaneHeaderText = $"Local Library ({CompatibleLibraryBooks.Count} available · check to install)";
     }
 
     private void RebuildArchiveList()
@@ -591,9 +727,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         if (string.IsNullOrWhiteSpace(query))
             return true;
 
+        var category = CatalogMetadataHelper.GetCategoryDisplayName(pkg.SeriesKey, pkg.SeriesName);
         return pkg.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                pkg.Id.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-               pkg.Skills.Contains(query, StringComparison.OrdinalIgnoreCase);
+               pkg.Skills.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+               category.Contains(query, StringComparison.OrdinalIgnoreCase);
     }
 
     private void BeginOperation(string message)

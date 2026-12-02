@@ -220,6 +220,27 @@ public sealed class LibUsbBulkOnlyScsiTransport : IScsiTransport
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
+        var result = await ExecuteCdbWithStatusAsync(cdb, dataBuffer, direction, timeout, cancellationToken)
+            .ConfigureAwait(false);
+        if (!result.IsSuccess)
+        {
+            var opcode = cdb.Length > 0 ? cdb.Span[0] : (byte)0;
+            throw new ScsiCommandFailedException(
+                opcode,
+                result.ScsiStatus,
+                result.FailureDetail ?? $"SCSI command 0x{opcode:X2} failed with CSW status 0x{result.ScsiStatus:X2}.");
+        }
+
+        return result.BytesTransferred;
+    }
+
+    public async Task<ScsiCommandResult> ExecuteCdbWithStatusAsync(
+        ReadOnlyMemory<byte> cdb,
+        Memory<byte> dataBuffer,
+        ScsiDataDirection direction,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         var timeoutMs = (int)(timeout ?? TimeSpan.FromSeconds(10)).TotalMilliseconds;
@@ -235,7 +256,7 @@ public sealed class LibUsbBulkOnlyScsiTransport : IScsiTransport
         }
     }
 
-    private int ExecuteCdbCore(
+    private ScsiCommandResult ExecuteCdbCore(
         ReadOnlySpan<byte> cdb,
         Span<byte> dataBuffer,
         ScsiDataDirection direction,
@@ -302,9 +323,12 @@ public sealed class LibUsbBulkOnlyScsiTransport : IScsiTransport
         }
 
         if (status != UsbBotProtocol.CswStatusPassed)
-            throw new ScsiCommandFailedException(cdb[0], status, $"SCSI command 0x{cdb[0]:X2} failed with CSW status 0x{status:X2} (residue={residue}).");
+        {
+            var detail = $"SCSI command 0x{cdb[0]:X2} failed with CSW status 0x{status:X2} (residue={residue}).";
+            return new ScsiCommandResult(dataTransferred, status, FailureDetail: detail);
+        }
 
-        return dataTransferred;
+        return new ScsiCommandResult(dataTransferred, 0);
     }
 
     private void ClearEndpointHalt(byte endpointAddress)

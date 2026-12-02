@@ -1,5 +1,7 @@
 using Avalonia.Media.Imaging;
 using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
+using OpenLeapStartManager.Catalog;
 using OpenLeapStartManager.Core.Models;
 
 namespace OpenLeapStartManager.App.ViewModels;
@@ -7,8 +9,11 @@ namespace OpenLeapStartManager.App.ViewModels;
 public sealed partial class BookItemViewModel : ObservableObject
 {
     private readonly Action<BookItemViewModel, bool>? _onSelectionChanged;
+    private readonly Action<BookItemViewModel>? _onOpenDetails;
     private Bitmap? _thumbnail;
     private bool _thumbnailLoaded;
+    private Bitmap? _coverImage;
+    private bool _coverImageLoaded;
 
     public BookPackage Package { get; }
     public bool IsInstalledOnDevice { get; }
@@ -22,13 +27,15 @@ public sealed partial class BookItemViewModel : ObservableObject
         bool isInstalledOnDevice,
         bool isDevicePaneItem,
         bool isSelected = false,
-        Action<BookItemViewModel, bool>? onSelectionChanged = null)
+        Action<BookItemViewModel, bool>? onSelectionChanged = null,
+        Action<BookItemViewModel>? onOpenDetails = null)
     {
         Package = package ?? throw new ArgumentNullException(nameof(package));
         IsInstalledOnDevice = isInstalledOnDevice;
         IsDevicePaneItem = isDevicePaneItem;
         _isSelected = isSelected;
         _onSelectionChanged = onSelectionChanged;
+        _onOpenDetails = onOpenDetails;
     }
 
     public string Id => Package.Id;
@@ -36,6 +43,15 @@ public sealed partial class BookItemViewModel : ObservableObject
     public string FamilyBadge => Package.Family.ToPackagePrefix();
     public string Skills => Package.Skills;
     public string Version => Package.Version;
+    public string CategoryBadge => CatalogMetadataHelper.GetCategoryDisplayName(Package.SeriesKey, Package.SeriesName);
+    public string LocaleBadge => Package.Locales is { Count: > 0 } ? string.Join(", ", Package.Locales) : string.Empty;
+    public bool HasLocales => Package.Locales is { Count: > 0 };
+    public string LocaleDisplayText => Package.Locales is { Count: > 0 }
+        ? string.Join(", ", Package.Locales.Select(CatalogMetadataHelper.GetLocaleDisplayName))
+        : "Unspecified";
+    public string FormattedDetails => CatalogMetadataHelper.FormatDetailsText(Package.Details);
+    public bool HasSkills => !string.IsNullOrWhiteSpace(Package.Skills);
+    public bool HasDetails => !string.IsNullOrWhiteSpace(FormattedDetails);
     public bool HasLocalPackage => Package.HasLocalPackage && File.Exists(Package.LocalFilePath);
 
     public bool CanSelect => IsDevicePaneItem
@@ -65,20 +81,48 @@ public sealed partial class BookItemViewModel : ObservableObject
                         ? Package.CoverImagePath
                         : null);
 
-                if (path is not null)
-                {
-                    try
-                    {
-                        _thumbnail = new Bitmap(path);
-                    }
-                    catch
-                    {
-                        _thumbnail = null;
-                    }
-                }
+                _thumbnail = LoadBitmapSafe(path);
             }
 
             return _thumbnail;
+        }
+    }
+
+    public Bitmap? CoverImage
+    {
+        get
+        {
+            if (!_coverImageLoaded)
+            {
+                _coverImageLoaded = true;
+                var path = !string.IsNullOrWhiteSpace(Package.CoverImagePath) && File.Exists(Package.CoverImagePath)
+                    ? Package.CoverImagePath
+                    : (!string.IsNullOrWhiteSpace(Package.ThumbnailPath) && File.Exists(Package.ThumbnailPath)
+                        ? Package.ThumbnailPath
+                        : null);
+
+                _coverImage = LoadBitmapSafe(path);
+            }
+
+            return _coverImage;
+        }
+    }
+
+    [RelayCommand]
+    private void OpenDetails() => _onOpenDetails?.Invoke(this);
+
+    private static Bitmap? LoadBitmapSafe(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return null;
+
+        try
+        {
+            return new Bitmap(path);
+        }
+        catch
+        {
+            return null;
         }
     }
 

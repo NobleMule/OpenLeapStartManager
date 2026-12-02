@@ -109,28 +109,33 @@ public sealed partial class DftpClient
     public async Task UnlockAsync(CancellationToken cancellationToken = default)
     {
         _log?.Invoke("SCSI: Sending vendor Unlock (0xC2)");
-        try
+        var result = await _scsi.ExecuteCdbWithStatusAsync(
+            ScsiCdbBuilder.BuildVendorUnlock(),
+            Memory<byte>.Empty,
+            ScsiDataDirection.None,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (!result.IsSuccess)
         {
-            await _scsi.ExecuteCdbAsync(
-                ScsiCdbBuilder.BuildVendorUnlock(),
-                Memory<byte>.Empty,
-                ScsiDataDirection.None,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
-        catch (ScsiCommandFailedException ex)
-        {
-            _log?.Invoke($"SCSI: Unlock (0xC2) returned status 0x{ex.StatusCode:X2} ({ex.Message}); continuing to DFTP session.");
+            var detail = result.FailureDetail
+                ?? $"SenseKey=0x{result.SenseKey:X2}, ASC=0x{result.Asc:X2}, ASCQ=0x{result.Ascq:X2}";
+            _log?.Invoke($"SCSI: Unlock (0xC2) returned status 0x{result.ScsiStatus:X2} ({detail}); continuing to DFTP session.");
         }
     }
 
     public async Task LockAsync(CancellationToken cancellationToken = default)
     {
         _log?.Invoke("SCSI: Sending vendor Lock (0xC1)");
-        await _scsi.ExecuteCdbAsync(
+        var result = await _scsi.ExecuteCdbWithStatusAsync(
             ScsiCdbBuilder.BuildVendorLock(),
             Memory<byte>.Empty,
             ScsiDataDirection.None,
             cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (!result.IsSuccess)
+        {
+            var detail = result.FailureDetail
+                ?? $"SenseKey=0x{result.SenseKey:X2}, ASC=0x{result.Asc:X2}, ASCQ=0x{result.Ascq:X2}";
+            _log?.Invoke($"SCSI: Lock (0xC1) returned status 0x{result.ScsiStatus:X2} ({detail}).");
+        }
     }
 
     public async Task NoopAsync(CancellationToken cancellationToken = default)

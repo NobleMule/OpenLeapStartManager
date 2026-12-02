@@ -155,6 +155,28 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
+        var result = await ExecuteCdbWithStatusAsync(cdb, dataBuffer, direction, timeout, cancellationToken)
+            .ConfigureAwait(false);
+        if (!result.IsSuccess)
+        {
+            var opcode = cdb.Length > 0 ? cdb.Span[0] : (byte)0;
+            throw new ScsiCommandFailedException(
+                opcode,
+                result.ScsiStatus,
+                result.FailureDetail ?? $"SCSI command 0x{opcode:X2} returned non-zero status 0x{result.ScsiStatus:X2}.");
+        }
+
+        return result.BytesTransferred;
+    }
+
+    [SupportedOSPlatform("windows")]
+    public async Task<ScsiCommandResult> ExecuteCdbWithStatusAsync(
+        ReadOnlyMemory<byte> cdb,
+        Memory<byte> dataBuffer,
+        ScsiDataDirection direction,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         var timeoutSec = (uint)Math.Max(1, (int)(timeout ?? TimeSpan.FromSeconds(15)).TotalSeconds);
@@ -171,7 +193,7 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
     }
 
     [SupportedOSPlatform("windows")]
-    private int ExecuteCdbCore(
+    private ScsiCommandResult ExecuteCdbCore(
         ReadOnlySpan<byte> cdb,
         Span<byte> dataBuffer,
         ScsiDataDirection direction,
@@ -222,13 +244,11 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
             var scsiStatus = ioBuffer[2];
             if (scsiStatus != 0)
             {
-                var senseKey = ioBuffer[senseOffset + 2] & 0x0F;
+                var senseKey = (byte)(ioBuffer[senseOffset + 2] & 0x0F);
                 var asc = ioBuffer[senseOffset + 12];
                 var ascq = ioBuffer[senseOffset + 13];
-                throw new ScsiCommandFailedException(
-                    cdb[0],
-                    scsiStatus,
-                    $"SCSI command 0x{cdb[0]:X2} returned non-zero status 0x{scsiStatus:X2} (SenseKey=0x{senseKey:X2}, ASC=0x{asc:X2}, ASCQ=0x{ascq:X2}).");
+                var detail = $"SCSI command 0x{cdb[0]:X2} returned non-zero status 0x{scsiStatus:X2} (SenseKey=0x{senseKey:X2}, ASC=0x{asc:X2}, ASCQ=0x{ascq:X2}).";
+                return new ScsiCommandResult(0, scsiStatus, senseKey, asc, ascq, detail);
             }
 
             var returnedLength = BinaryPrimitives.ReadUInt32LittleEndian(ioBuffer.AsSpan(12, 4));
@@ -236,7 +256,7 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
             if (direction == ScsiDataDirection.In && transferred > 0)
                 ioBuffer.AsSpan(dataOffset, transferred).CopyTo(dataBuffer);
 
-            return transferred;
+            return new ScsiCommandResult(transferred, 0);
         }
         finally
         {
