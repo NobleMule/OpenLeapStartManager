@@ -56,9 +56,21 @@ public static class DeviceFamilyExtensions
     public static string ToDisplayName(this DeviceFamily family) => family switch
     {
         DeviceFamily.Delo => "LeapStart (Audio)",
-        DeviceFamily.Holo => "LeapStart 3D (Holo)",
-        DeviceFamily.Hlo2 => "LeapStart 3D 2019",
-        DeviceFamily.Lssb => "LeapStart Pen",
+        DeviceFamily.Holo => "LeapStart 3D",
+        DeviceFamily.Hlo2 => "LeapStart 3D (2019)",
+        DeviceFamily.Lssb => "LeapStart Go (Pen)",
+        _ => family.ToString()
+    };
+
+    /// <summary>
+    /// End-user explanation of which physical LeapStart hardware this package family targets.
+    /// </summary>
+    public static string ToHardwareDescription(this DeviceFamily family) => family switch
+    {
+        DeviceFamily.Delo => "Original LeapStart & LeapStart 2020 — audio-only books, no screen (DELO)",
+        DeviceFamily.Holo => "LeapStart 3D (2018) — includes lid screen 3D animations (HOLO)",
+        DeviceFamily.Hlo2 => "LeapStart 3D (2019 revision) — 2019 hardware with lid screen animations (HLO2)",
+        DeviceFamily.Lssb => "LeapStart Go — standalone stylus pen with built-in screen (LSSB)",
         _ => family.ToString()
     };
 

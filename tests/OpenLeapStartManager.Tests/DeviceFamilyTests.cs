@@ -55,4 +55,20 @@ public class DeviceFamilyTests
     {
         Assert.False(DeviceFamilyExtensions.TryFromUsbProductId(0x9999, out _));
     }
+
+    [Theory]
+    [InlineData(DeviceFamily.Delo, "LeapStart (Audio)", "DELO")]
+    [InlineData(DeviceFamily.Holo, "LeapStart 3D", "HOLO")]
+    [InlineData(DeviceFamily.Hlo2, "LeapStart 3D (2019)", "HLO2")]
+    [InlineData(DeviceFamily.Lssb, "LeapStart Go (Pen)", "LSSB")]
+    public void Extensions_ReturnFriendlyDisplayNamesAndHardwareDescriptions(
+        DeviceFamily family,
+        string expectedDisplayName,
+        string expectedPrefixInDescription)
+    {
+        Assert.Equal(expectedDisplayName, family.ToDisplayName());
+        var description = family.ToHardwareDescription();
+        Assert.False(string.IsNullOrWhiteSpace(description));
+        Assert.Contains(expectedPrefixInDescription, description, StringComparison.Ordinal);
+    }
 }

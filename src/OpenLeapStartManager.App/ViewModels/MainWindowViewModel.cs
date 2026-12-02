@@ -25,6 +25,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private bool _localeFiltersInitialized;
     private bool _suppressFilterRebuild;
 
+    private static readonly FamilyFilterOption AllDevicesFilterOption = new("All Devices", null);
+
     public StorageBarViewModel StorageBar { get; } = new();
 
     public ObservableCollection<BookItemViewModel> DeviceBooks { get; } = [];
@@ -34,8 +36,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public ObservableCollection<string> DiagnosticLogs { get; } = [];
     public ObservableCollection<string> LibraryCategoryFilterOptions { get; } = [CatalogMetadataHelper.AllCategoriesOption];
     public ObservableCollection<LocaleFilterOptionViewModel> LibraryLocaleFilters { get; } = [];
+    public ObservableCollection<string> ArchiveCategoryFilterOptions { get; } = [CatalogMetadataHelper.AllCategoriesOption];
+    public ObservableCollection<LocaleFilterOptionViewModel> ArchiveLocaleFilters { get; } = [];
 
-    public IReadOnlyList<string> FamilyFilterOptions { get; } = ["All", "DELO", "HOLO", "HLO2", "LSSB"];
+    public IReadOnlyList<FamilyFilterOption> ArchiveFamilyFilterOptions { get; } =
+    [
+        AllDevicesFilterOption,
+        new(DeviceFamily.Delo.ToDisplayName(), DeviceFamily.Delo),
+        new(DeviceFamily.Holo.ToDisplayName(), DeviceFamily.Holo),
+        new(DeviceFamily.Hlo2.ToDisplayName(), DeviceFamily.Hlo2),
+        new(DeviceFamily.Lssb.ToDisplayName(), DeviceFamily.Lssb)
+    ];
 
     [ObservableProperty] private ConnectedDevice? _connectedDevice;
     [ObservableProperty] private string _statusMessage = "Ready. Connect a LeapStart device or sync your offline library.";
@@ -51,7 +62,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _deviceSearchText = string.Empty;
     [ObservableProperty] private string _librarySearchText = string.Empty;
     [ObservableProperty] private string _archiveSearchText = string.Empty;
-    [ObservableProperty] private string _selectedArchiveFamilyFilter = "All";
+    [ObservableProperty] private FamilyFilterOption _selectedArchiveFamilyFilter = AllDevicesFilterOption;
+    [ObservableProperty] private string _selectedArchiveCategoryFilter = CatalogMetadataHelper.AllCategoriesOption;
     [ObservableProperty] private string _loginEmail = string.Empty;
     [ObservableProperty] private string _loginPassword = string.Empty;
     [ObservableProperty] private bool _isSignedIn;
@@ -99,7 +111,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             RebuildDeviceAndLibraryLists();
     }
     partial void OnArchiveSearchTextChanged(string value) => RebuildArchiveList();
-    partial void OnSelectedArchiveFamilyFilterChanged(string value) => RebuildArchiveList();
+    partial void OnSelectedArchiveFamilyFilterChanged(FamilyFilterOption value)
+    {
+        if (!_suppressFilterRebuild)
+            RebuildArchiveList();
+    }
+    partial void OnSelectedArchiveCategoryFilterChanged(string value)
+    {
+        if (!_suppressFilterRebuild)
+            RebuildArchiveList();
+    }
 
     [RelayCommand]
     private void CloseBookDetails() => SelectedDetailsBook = null;
@@ -116,7 +137,6 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             RefreshLibraryFilterOptions();
             RebuildDeviceAndLibraryLists();
             RebuildArchiveList();
-            UpdateArchiveStats();
         }
         catch (Exception ex)
         {
@@ -137,7 +157,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
             ConnectedDevice = device;
             IsConnected = true;
-            DeviceBadgeText = $"{device.ModelName} ({device.Family.ToPackagePrefix()})";
+            var familyName = device.Family.ToDisplayName();
+            DeviceBadgeText = string.Equals(device.ModelName, familyName, StringComparison.OrdinalIgnoreCase)
+                ? device.ModelName
+                : $"{device.ModelName} · {familyName}";
             DeviceSubtext = $"ID: {device.Id} · Firmware: {(string.IsNullOrWhiteSpace(device.FirmwareVersion) ? "—" : device.FirmwareVersion)} · Locale: {device.Locale}";
             UpdateBatteryIndicators(device);
 
@@ -534,6 +557,16 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 ? previousCategory
                 : CatalogMetadataHelper.AllCategoriesOption;
 
+            var previousArchiveCategory = SelectedArchiveCategoryFilter;
+            ArchiveCategoryFilterOptions.Clear();
+            ArchiveCategoryFilterOptions.Add(CatalogMetadataHelper.AllCategoriesOption);
+            foreach (var category in categories)
+                ArchiveCategoryFilterOptions.Add(category);
+
+            SelectedArchiveCategoryFilter = ArchiveCategoryFilterOptions.Contains(previousArchiveCategory)
+                ? previousArchiveCategory
+                : CatalogMetadataHelper.AllCategoriesOption;
+
             var availableLocales = _allCatalogBooks
                 .SelectMany(b => b.Locales)
                 .Select(CatalogMetadataHelper.NormalizeLocaleCode)
@@ -549,25 +582,44 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                 .Select(f => f.Code)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
+            var previouslySelectedArchive = ArchiveLocaleFilters
+                .Where(f => f.IsSelected)
+                .Select(f => f.Code)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
             var defaultLocale = !_localeFiltersInitialized && availableLocales.Count > 0
                 ? CatalogMetadataHelper.ResolveDefaultLocale(availableLocales)
                 : null;
 
             LibraryLocaleFilters.Clear();
+            ArchiveLocaleFilters.Clear();
             foreach (var code in availableLocales)
             {
+                var displayName = CatalogMetadataHelper.GetLocaleDisplayName(code);
                 var isSelected = _localeFiltersInitialized
                     ? previouslySelected.Contains(code)
                     : string.Equals(code, defaultLocale, StringComparison.OrdinalIgnoreCase);
 
                 LibraryLocaleFilters.Add(new LocaleFilterOptionViewModel(
                     code,
-                    CatalogMetadataHelper.GetLocaleDisplayName(code),
+                    displayName,
                     isSelected,
                     () =>
                     {
                         if (!_suppressFilterRebuild)
                             RebuildDeviceAndLibraryLists();
+                    }));
+
+                // Archive keeps NO default language filter selection so the entire catalog shows by default.
+                var archiveSelected = previouslySelectedArchive.Contains(code);
+                ArchiveLocaleFilters.Add(new LocaleFilterOptionViewModel(
+                    code,
+                    displayName,
+                    archiveSelected,
+                    () =>
+                    {
+                        if (!_suppressFilterRebuild)
+                            RebuildArchiveList();
                     }));
             }
 
@@ -679,28 +731,57 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     private void RebuildArchiveList()
     {
         ArchiveBooks.Clear();
-        foreach (var pkg in _allCatalogBooks)
-        {
-            if (SelectedArchiveFamilyFilter != "All" &&
-                !string.Equals(pkg.Family.ToPackagePrefix(), SelectedArchiveFamilyFilter, StringComparison.OrdinalIgnoreCase))
+        var targetFamily = SelectedArchiveFamilyFilter?.Family;
+        var filterByCategory = !string.IsNullOrWhiteSpace(SelectedArchiveCategoryFilter) &&
+                               !string.Equals(SelectedArchiveCategoryFilter, CatalogMetadataHelper.AllCategoriesOption, StringComparison.OrdinalIgnoreCase);
+        var selectedLocales = ArchiveLocaleFilters
+            .Where(l => l.IsSelected)
+            .Select(l => l.Code)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var filtered = _allCatalogBooks
+            .Where(pkg =>
             {
-                continue;
-            }
+                if (targetFamily.HasValue && pkg.Family != targetFamily.Value)
+                    return false;
 
-            if (!MatchesSearch(pkg, ArchiveSearchText))
-                continue;
+                if (filterByCategory)
+                {
+                    var pkgCategory = CatalogMetadataHelper.GetCategoryDisplayName(pkg.SeriesKey, pkg.SeriesName);
+                    if (!string.Equals(pkgCategory, SelectedArchiveCategoryFilter, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
 
+                // When no language checkbox is ticked, show all languages.
+                if (selectedLocales.Count > 0 && (pkg.Locales.Count == 0 || !pkg.Locales.Any(selectedLocales.Contains)))
+                    return false;
+
+                return MatchesSearch(pkg, ArchiveSearchText);
+            })
+            .OrderBy(pkg => CatalogMetadataHelper.GetCategorySortOrder(
+                CatalogMetadataHelper.GetCategoryDisplayName(pkg.SeriesKey, pkg.SeriesName)))
+            .ThenBy(pkg => pkg.Title, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(pkg => pkg.Family)
+            .ThenBy(pkg => pkg.Id, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var pkg in filtered)
+        {
             ArchiveBooks.Add(new BookItemViewModel(
                 pkg,
                 isInstalledOnDevice: _queue.InstalledPackageIds.Contains(pkg.Id),
-                isDevicePaneItem: false));
+                isDevicePaneItem: false,
+                onOpenDetails: OpenBookDetails));
         }
+
+        UpdateArchiveStats();
     }
 
     private void UpdateArchiveStats()
     {
         var downloaded = _allCatalogBooks.Count(b => b.HasLocalPackage && File.Exists(b.LocalFilePath));
-        ArchiveStatsText = $"{_allCatalogBooks.Count} books in catalog · {downloaded} downloaded offline";
+        ArchiveStatsText = ArchiveBooks.Count == _allCatalogBooks.Count
+            ? $"{_allCatalogBooks.Count} books in catalog · {downloaded} downloaded offline"
+            : $"Showing {ArchiveBooks.Count} of {_allCatalogBooks.Count} books · {downloaded} downloaded offline";
     }
 
     private void RefreshQueueIndicators()
@@ -731,7 +812,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         return pkg.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                pkg.Id.Contains(query, StringComparison.OrdinalIgnoreCase) ||
                pkg.Skills.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-               category.Contains(query, StringComparison.OrdinalIgnoreCase);
+               category.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+               pkg.Family.ToDisplayName().Contains(query, StringComparison.OrdinalIgnoreCase) ||
+               pkg.Family.ToPackagePrefix().Contains(query, StringComparison.OrdinalIgnoreCase) ||
+               pkg.Locales.Any(l => l.Contains(query, StringComparison.OrdinalIgnoreCase));
     }
 
     private void BeginOperation(string message)

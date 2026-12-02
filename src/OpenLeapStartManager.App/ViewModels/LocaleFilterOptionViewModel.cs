@@ -1,6 +1,12 @@
 using CommunityToolkit.Mvvm.ComponentModel;
+using OpenLeapStartManager.Core.Models;
 
 namespace OpenLeapStartManager.App.ViewModels;
+
+public sealed record FamilyFilterOption(string DisplayName, DeviceFamily? Family)
+{
+    public override string ToString() => DisplayName;
+}
 
 public sealed partial class LocaleFilterOptionViewModel : ObservableObject
 {

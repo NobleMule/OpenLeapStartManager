@@ -40,7 +40,8 @@ public sealed partial class BookItemViewModel : ObservableObject
 
     public string Id => Package.Id;
     public string Title => Package.Title;
-    public string FamilyBadge => Package.Family.ToPackagePrefix();
+    public string FamilyBadge => Package.Family.ToDisplayName();
+    public string FamilyTooltip => Package.Family.ToHardwareDescription();
     public string Skills => Package.Skills;
     public string Version => Package.Version;
     public string CategoryBadge => CatalogMetadataHelper.GetCategoryDisplayName(Package.SeriesKey, Package.SeriesName);
