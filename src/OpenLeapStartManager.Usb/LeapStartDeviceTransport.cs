@@ -53,8 +53,8 @@ public sealed class LeapStartDeviceTransport : IDeviceTransport
 
         if (OperatingSystem.IsWindows())
         {
-            _log?.Invoke("USB: Falling back to Windows IOCTL_SCSI_PASS_THROUGH_DIRECT...");
-            return WindowsScsiPassThroughTransport.Open(deviceId);
+            _log?.Invoke("USB: Falling back to Windows IOCTL_SCSI_PASS_THROUGH...");
+            return WindowsScsiPassThroughTransport.Open(deviceId, _log);
         }
 
         throw libUsbError;
@@ -121,7 +121,7 @@ public sealed class LeapStartDeviceTransport : IDeviceTransport
             await DisconnectCoreAsync().ConfigureAwait(false);
 
             _log?.Invoke($"USB: Opening LeapStart device ({deviceId ?? "first available"})...");
-            _scsi = _transportFactory(deviceId);
+            _scsi = await Task.Run(() => _transportFactory(deviceId), cancellationToken).ConfigureAwait(false);
             _dftp = new DftpClient(_scsi, _log, _aesKey);
 
             await _dftp.UnlockAsync(cancellationToken).ConfigureAwait(false);

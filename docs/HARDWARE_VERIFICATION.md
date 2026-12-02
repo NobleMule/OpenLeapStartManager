@@ -17,8 +17,9 @@ Provide it via **either**:
 ## 2. Platform USB Setup
 
 ### Windows
-* **Automatic fallback (no driver changes required):** If the LeapStart is bound to the default Windows USB Mass Storage driver (`USBSTOR`), `LeapStartDeviceTransport` automatically falls back to `WindowsScsiPassThroughTransport` (`IOCTL_SCSI_PASS_THROUGH_DIRECT`), so official LeapFrog Connect continues to work alongside Open LeapStart Manager.
-* **Direct USB BOT (optional, faster):** `libusb-1.0` is bundled via `libusb.runtime`. To bypass Windows' ~110s `USBSTOR` mount/enumeration delay, you may optionally bind the device (`VID_0F63`) to **WinUSB** using [Zadig](https://zadig.akeo.ie/).
+* **Automatic fallback (no driver changes required):** If the LeapStart is bound to the default Windows USB Mass Storage driver (`USBSTOR`), `LeapStartDeviceTransport` automatically falls back to `WindowsScsiPassThroughTransport` (`FSCTL_LOCK_VOLUME` + buffered `IOCTL_SCSI_PASS_THROUGH`), so official LeapFrog Connect continues to work alongside Open LeapStart Manager. Because Windows restricts raw `PhysicalDrive` SCSI pass-through on `USBSTOR` to Administrators, [app.manifest](../src/OpenLeapStartManager.App/app.manifest) currently requests `requireAdministrator` on Windows until an installer/service is added.
+* **Windows Defender Controlled Folder Access:** If **Controlled Folder Access** is enabled in Windows Security, Windows blocks unsigned executables from raw `\\.\PhysicalDrive*` SCSI pass-through (**Event ID 1127** / Win32 error `5` `Access Denied`). Add `OpenLeapStartManager.App.exe` under **Windows Security → Virus & threat protection → Ransomware protection → Controlled folder access → Allow an app through Controlled folder access** (or use `WinUSB` via Zadig).
+* **Direct USB BOT (optional, faster):** `libusb-1.0` is bundled via `libusb.runtime`. To bypass Windows' ~110s `USBSTOR` mount/enumeration delay (and run without Administrator elevation), you may optionally bind the device (`VID_0F63`) to **WinUSB** using [Zadig](https://zadig.akeo.ie/).
 * Close `LeapFrogConnect2.exe` and `LeapStart_Plugin.exe` before connecting so they do not hold exclusive handles to the device.
 
 ### macOS

@@ -58,6 +58,58 @@ public class ScsiAndDftpProtocolTests : IDisposable
     }
 
     [Fact]
+    public void WindowsScsiPassThroughTransport_BuildBuffer_MatchesWindowsNtddscsiLayout()
+    {
+        var writeCdb = ScsiCdbBuilder.BuildWrite10Fua(ScsiCdbBuilder.ControlChannelLba, 1);
+        var payload = Encoding.ASCII.GetBytes("INFO\n");
+
+        // 64-bit SCSI_PASS_THROUGH layout: Length=56, DataBufferOffset=88, SenseInfoOffset=56, Cdb at 36
+        var buf64 = WindowsScsiPassThroughTransport.BuildScsiPassThroughBuffer(
+            writeCdb,
+            payload,
+            payload.Length,
+            ScsiDataDirection.Out,
+            timeoutSeconds: 15,
+            is64Bit: true,
+            out var sense64,
+            out var data64);
+
+        Assert.Equal(56, BinaryPrimitives.ReadUInt16LittleEndian(buf64.AsSpan(0, 2)));
+        Assert.Equal(10, buf64[6]);
+        Assert.Equal(32, buf64[7]);
+        Assert.Equal((byte)ScsiDataDirection.Out, buf64[8]);
+        Assert.Equal((uint)payload.Length, BinaryPrimitives.ReadUInt32LittleEndian(buf64.AsSpan(12, 4)));
+        Assert.Equal(15u, BinaryPrimitives.ReadUInt32LittleEndian(buf64.AsSpan(16, 4)));
+        Assert.Equal(56, sense64);
+        Assert.Equal(88, data64);
+        Assert.Equal(88uL, BinaryPrimitives.ReadUInt64LittleEndian(buf64.AsSpan(24, 8)));
+        Assert.Equal(56u, BinaryPrimitives.ReadUInt32LittleEndian(buf64.AsSpan(32, 4)));
+        Assert.Equal(writeCdb, buf64.AsSpan(36, 10).ToArray());
+        Assert.Equal(payload, buf64.AsSpan(88, payload.Length).ToArray());
+
+        // 32-bit SCSI_PASS_THROUGH layout (NO_DATA 0xC2): Length=44, DataBufferOffset=80, SenseInfoOffset=44, Cdb at 28
+        var unlockCdb = ScsiCdbBuilder.BuildVendorUnlock();
+        var buf32 = WindowsScsiPassThroughTransport.BuildScsiPassThroughBuffer(
+            unlockCdb,
+            ReadOnlySpan<byte>.Empty,
+            0,
+            ScsiDataDirection.None,
+            timeoutSeconds: 10,
+            is64Bit: false,
+            out var sense32,
+            out var data32);
+
+        Assert.Equal(44, BinaryPrimitives.ReadUInt16LittleEndian(buf32.AsSpan(0, 2)));
+        Assert.Equal((byte)ScsiDataDirection.None, buf32[8]);
+        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(buf32.AsSpan(12, 4)));
+        Assert.Equal(44, sense32);
+        Assert.Equal(80, data32);
+        Assert.Equal(80u, BinaryPrimitives.ReadUInt32LittleEndian(buf32.AsSpan(20, 4)));
+        Assert.Equal(44u, BinaryPrimitives.ReadUInt32LittleEndian(buf32.AsSpan(24, 4)));
+        Assert.Equal(unlockCdb, buf32.AsSpan(28, 10).ToArray());
+    }
+
+    [Fact]
     public async Task LeapStartDeviceTransport_ConnectInventoryRemoveInstallAndDisconnect_EndToEnd()
     {
         Directory.CreateDirectory(_tempDir);
@@ -128,7 +180,195 @@ public class ScsiAndDftpProtocolTests : IDisposable
         Assert.True(fakeScsi.Locked);
     }
 
-    private sealed class FakeScsiTransport(ushort vid, ushort pid) : IScsiTransport
+    [Fact]
+    public async Task DftpClient_UnlockAsync_ContinuesWhenDeviceReturnsScsiCheckCondition()
+    {
+        var scsiWithCheckCondition = new FakeScsiTransport(
+            DeviceFamilyExtensions.LeapFrogVendorId,
+            DeviceFamilyExtensions.LeapStart2020ProductId,
+            onUnlock: () => throw new ScsiCommandFailedException(0xC2, 0x02, "Check Condition"));
+
+        await using var okTransport = new LeapStartDeviceTransport(transportFactory: _ => scsiWithCheckCondition);
+        var device = await okTransport.ConnectAsync();
+
+        Assert.True(okTransport.IsConnected);
+        Assert.Equal("SN-2020-TEST", device.Id);
+
+        var scsiWithTransportError = new FakeScsiTransport(
+            DeviceFamilyExtensions.LeapFrogVendorId,
+            DeviceFamilyExtensions.LeapStart2020ProductId,
+            onUnlock: () => throw new IOException("Access Denied"));
+
+        await using var failingTransport = new LeapStartDeviceTransport(transportFactory: _ => scsiWithTransportError);
+        await Assert.ThrowsAsync<IOException>(() => failingTransport.ConnectAsync());
+        Assert.False(failingTransport.IsConnected);
+    }
+
+    [Fact]
+    public void DftpResponse_Parse_HandlesMultilineVersionAndGetsResponses()
+    {
+        var infoResp = DftpResponse.Parse("Version=4\n200 OK\n\0");
+        Assert.True(infoResp.IsOk);
+        Assert.Equal(200, infoResp.StatusCode);
+        Assert.Null(infoResp.PayloadSize);
+        Assert.Equal("Version=4", infoResp.Body);
+        Assert.Equal("200 OK", infoResp.StatusLine);
+
+        var serialResp = DftpResponse.Parse("SERIAL=\"76134100020158312D75\"\r\n200 OK\r\n");
+        Assert.True(serialResp.IsOk);
+        Assert.Equal("SERIAL=\"76134100020158312D75\"", serialResp.Body);
+
+        var batteryResp = DftpResponse.Parse("BATTERYLEVEL=2392\n200 OK\n");
+        Assert.True(batteryResp.IsOk);
+        Assert.Equal("BATTERYLEVEL=2392", batteryResp.Body);
+
+        var numericBodyResp = DftpResponse.Parse("212377600\n200 OK\n");
+        Assert.True(numericBodyResp.IsOk);
+        Assert.Equal(200, numericBodyResp.StatusCode);
+        Assert.Equal("212377600", numericBodyResp.Body);
+
+        var singleSized = DftpResponse.Parse("200 OK:128\n");
+        Assert.True(singleSized.IsOk);
+        Assert.Equal(128L, singleSized.PayloadSize);
+        Assert.Equal(string.Empty, singleSized.Body);
+
+        var eof = DftpResponse.Parse("101 EOF:42\n");
+        Assert.True(eof.IsEof);
+        Assert.Equal(42L, eof.PayloadSize);
+
+        var busy = DftpResponse.Parse("102 BUSY\n");
+        Assert.True(busy.IsBusy);
+        Assert.Null(busy.PayloadSize);
+
+        var error = DftpResponse.Parse("550 Not Found\n");
+        Assert.True(error.IsError);
+        Assert.Equal(550, error.StatusCode);
+    }
+
+    [Fact]
+    public void DftpClient_DecodeLeapFrogLocale_DecodesKnownHexLocales()
+    {
+        Assert.Equal("en_US", DftpClient.DecodeLeapFrogLocale("0x00300401"));
+        Assert.Equal("en_GB", DftpClient.DecodeLeapFrogLocale("0x00300404"));
+        Assert.Equal("en_CA", DftpClient.DecodeLeapFrogLocale("0x00300402"));
+        Assert.Equal("fr_FR", DftpClient.DecodeLeapFrogLocale("0x00300c06"));
+        Assert.Equal("fr_CA", DftpClient.DecodeLeapFrogLocale("0x00300C02"));
+        Assert.Equal("es_MX", DftpClient.DecodeLeapFrogLocale("0x00300803"));
+        Assert.Equal("es_ES", DftpClient.DecodeLeapFrogLocale("0x00300805"));
+        Assert.Equal("de_DE", DftpClient.DecodeLeapFrogLocale("0x00301007"));
+        Assert.Equal("en_GB", DftpClient.DecodeLeapFrogLocale("en-gb"));
+        Assert.Null(DftpClient.DecodeLeapFrogLocale(null));
+        Assert.Null(DftpClient.DecodeLeapFrogLocale("   "));
+    }
+
+    [Fact]
+    public async Task DftpClient_Version4Protocol_QueriesGetsForSerialSpaceLocaleBatteryAndListsBooks()
+    {
+        var manifestBytes = Encoding.UTF8.GetBytes("0042001B\n0042001D\n00000000\nFFFFFFFF\n");
+        var scsi = new FakeScsiTransport(
+            DeviceFamilyExtensions.LeapFrogVendorId,
+            DeviceFamilyExtensions.LeapStart2020ProductId,
+            onCommand: cmd => cmd switch
+            {
+                "INFO" => ("Version=4\n200 OK\n", null),
+                "GETS SERIAL" => ("SERIAL=\"76134100020158312D75\"\n200 OK\n", null),
+                "GETS TOTALSPACE" => ("TOTALSPACE=212377600\n200 OK\n", null),
+                "GETS FREESPACE" => ("FREESPACE=156233728\n200 OK\n", null),
+                "GETS MFG_LOCALE" => ("MFG_LOCALE=0x00300404\n200 OK\n", null),
+                "GETS BATTERYLEVEL" => ("BATTERYLEVEL=2392\n200 OK\n", null),
+                "GETS BATTERYSTATUS" => ("BATTERYSTATUS=GOOD\n200 OK\n", null),
+                "RETR \\BookManifest" => ($"200 OK:{manifestBytes.Length}\n", manifestBytes),
+                "RETR \\AppManifest" => ("550 Not Found\n", null),
+                "LIST \\books" => ("\\books\\0042001A\n\\books\\0042005B\n00460001\n200 OK\n", null),
+                _ => null
+            });
+
+        await using var transport = new LeapStartDeviceTransport(transportFactory: _ => scsi);
+        var device = await transport.ConnectAsync();
+
+        Assert.Equal("76134100020158312D75", device.Id);
+        Assert.Equal(DeviceFamily.Delo, device.Family);
+        Assert.Equal("4", device.FirmwareVersion);
+        Assert.Equal("en_GB", device.Locale);
+        Assert.Equal(212377600L, device.MemoryTotalBytes);
+        Assert.Equal(156233728L, device.MemoryFreeBytes);
+        Assert.Equal(2392, device.BatteryMillivolts);
+        Assert.Equal("GOOD", device.BatteryStatus);
+        Assert.Equal(67, device.BatteryPercent);
+        Assert.False(device.IsBatteryLow);
+
+        var installed = await transport.GetInstalledPackageIdsAsync();
+        Assert.Equal(
+            [
+                "DELO-0x0042001A-000000",
+                "DELO-0x0042001B-000000",
+                "DELO-0x0042001D-000000",
+                "DELO-0x0042005B-000000",
+                "DELO-0x00460001-000000"
+            ],
+            installed);
+
+        // Explicit prefix entries must keep their original family without being duplicated under defaultFamily.
+        var mixed = DftpClient.ParsePackageIdsFromManifest("HOLO-0x0042001B-000000\n00460001", DeviceFamily.Delo);
+        Assert.Equal(["HOLO-0x0042001B-000000", "DELO-0x00460001-000000"], mixed);
+    }
+
+    [Fact]
+    public void ConnectedDevice_LowBatteryThresholds_MatchOfficialLeapStartRules()
+    {
+        var deloCutoff = new ConnectedDevice
+        {
+            Id = "D1",
+            ModelName = "LeapStart 2020",
+            Family = DeviceFamily.Delo,
+            BatteryMillivolts = 2150
+        };
+        Assert.Equal(2150, deloCutoff.LowBatteryThresholdMillivolts);
+        Assert.Equal(2510, deloCutoff.FullBatteryLevelMillivolts);
+        Assert.True(deloCutoff.IsBatteryLow);
+        Assert.Equal(0, deloCutoff.BatteryPercent);
+
+        var deloHealthy = deloCutoff with { BatteryMillivolts = 2392 };
+        Assert.False(deloHealthy.IsBatteryLow);
+        Assert.Equal(67, deloHealthy.BatteryPercent);
+
+        var holoLow = new ConnectedDevice
+        {
+            Id = "H1",
+            ModelName = "LeapStart 3D",
+            Family = DeviceFamily.Holo,
+            BatteryMillivolts = 2149
+        };
+        Assert.Equal(2150, holoLow.LowBatteryThresholdMillivolts);
+        Assert.True(holoLow.IsBatteryLow);
+
+        var hlo2Cutoff = new ConnectedDevice
+        {
+            Id = "H2",
+            ModelName = "LeapStart 3D 2019",
+            Family = DeviceFamily.Hlo2,
+            BatteryMillivolts = 3020
+        };
+        Assert.Equal(3020, hlo2Cutoff.LowBatteryThresholdMillivolts);
+        Assert.Equal(3360, hlo2Cutoff.FullBatteryLevelMillivolts);
+        Assert.True(hlo2Cutoff.IsBatteryLow);
+
+        var hlo2Ok = hlo2Cutoff with { BatteryMillivolts = 3021 };
+        Assert.False(hlo2Ok.IsBatteryLow);
+
+        var hlo2Full = hlo2Cutoff with { BatteryMillivolts = 3360 };
+        Assert.Equal(100, hlo2Full.BatteryPercent);
+
+        var unknown = hlo2Cutoff with { BatteryMillivolts = null };
+        Assert.False(unknown.IsBatteryLow);
+        Assert.Null(unknown.BatteryPercent);
+    }
+
+    private sealed class FakeScsiTransport(
+        ushort vid,
+        ushort pid,
+        Action? onUnlock = null,
+        Func<string, (string ControlResponse, byte[]? DataIn)?>? onCommand = null) : IScsiTransport
     {
         private readonly Queue<string> _controlResponses = new();
         private byte[] _nextDataIn = [];
@@ -155,6 +395,7 @@ public class ScsiAndDftpProtocolTests : IDisposable
             switch (op)
             {
                 case 0xC2:
+                    onUnlock?.Invoke();
                     Unlocked = true;
                     return Task.FromResult(0);
                 case 0xC1:
@@ -203,6 +444,17 @@ public class ScsiAndDftpProtocolTests : IDisposable
 
         private void HandleDftpCommand(string cmd)
         {
+            if (onCommand?.Invoke(cmd) is { } custom)
+            {
+                if (custom.DataIn is not null)
+                {
+                    _nextDataIn = custom.DataIn;
+                    _dataInOffset = 0;
+                }
+                _controlResponses.Enqueue(custom.ControlResponse);
+                return;
+            }
+
             if (cmd == "INFO")
             {
                 var info = "SerialNumber=SN-2020-TEST\nProductName=LeapStart 2020\nFirmwareVersion=2.1.0\nLocale=en_GB\nMemoryTotal=120000000\nMemoryFree=45000000\n";

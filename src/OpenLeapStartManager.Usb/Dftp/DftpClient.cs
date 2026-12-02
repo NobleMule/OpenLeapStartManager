@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using OpenLeapStartManager.Core.Abstractions;
@@ -8,9 +9,15 @@ using OpenLeapStartManager.Usb.Scsi;
 namespace OpenLeapStartManager.Usb.Dftp;
 
 /// <summary>
-/// Parsed response line from the LeapStart DFTP control channel (LBA 0x20).
+/// Parsed response from the LeapStart DFTP control channel (LBA 0x20),
+/// supporting both single-line responses ("200 OK:128") and Version=4 multi-line responses ("Version=4\n200 OK").
 /// </summary>
-public sealed record DftpResponse(int StatusCode, string RawMessage, long? PayloadSize)
+public sealed record DftpResponse(
+    int StatusCode,
+    string RawMessage,
+    long? PayloadSize,
+    string Body = "",
+    string StatusLine = "")
 {
     public bool IsOk => StatusCode == 200;
     public bool IsEof => StatusCode == 101;
@@ -21,17 +28,61 @@ public sealed record DftpResponse(int StatusCode, string RawMessage, long? Paylo
     public static DftpResponse Parse(string raw)
     {
         var trimmed = raw.Trim('\0', '\r', '\n', ' ');
-        if (trimmed.Length < 3 || !int.TryParse(trimmed[..3], out var code))
-            return new DftpResponse(0, trimmed, null);
+        if (string.IsNullOrEmpty(trimmed))
+            return new DftpResponse(0, string.Empty, null);
+
+        var lines = trimmed.Split(["\r\n", "\n", "\r"], StringSplitOptions.None);
+        var statusLineIndex = -1;
+        var code = 0;
+
+        for (var i = lines.Length - 1; i >= 0; i--)
+        {
+            var candidate = lines[i].Trim();
+            if (TryParseStatusCodePrefix(candidate, out var parsedCode))
+            {
+                statusLineIndex = i;
+                code = parsedCode;
+                break;
+            }
+        }
+
+        if (statusLineIndex < 0)
+            return new DftpResponse(0, trimmed, null, trimmed, string.Empty);
+
+        var statusLine = lines[statusLineIndex].Trim();
+        var bodyLines = lines
+            .Where((_, idx) => idx != statusLineIndex)
+            .Select(l => l.TrimEnd())
+            .Where(l => !string.IsNullOrWhiteSpace(l));
+        var body = string.Join('\n', bodyLines);
 
         long? size = null;
-        var colonIndex = trimmed.IndexOf(':');
-        if (colonIndex >= 0 && long.TryParse(trimmed[(colonIndex + 1)..].Trim(), out var parsedSize))
+        var colonIndex = statusLine.IndexOf(':');
+        if (colonIndex >= 0 &&
+            long.TryParse(statusLine[(colonIndex + 1)..].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedSize))
         {
             size = parsedSize;
         }
 
-        return new DftpResponse(code, trimmed, size);
+        return new DftpResponse(code, trimmed, size, body, statusLine);
+    }
+
+    private static bool TryParseStatusCodePrefix(string line, out int code)
+    {
+        code = 0;
+        if (line.Length < 3 ||
+            !char.IsAsciiDigit(line[0]) ||
+            !char.IsAsciiDigit(line[1]) ||
+            !char.IsAsciiDigit(line[2]))
+        {
+            return false;
+        }
+
+        // Require standalone 3-digit code or separator (' ', '\t', ':') so numeric body values are never treated as status lines.
+        if (line.Length > 3 && line[3] != ' ' && line[3] != '\t' && line[3] != ':')
+            return false;
+
+        return int.TryParse(line[..3], NumberStyles.Integer, CultureInfo.InvariantCulture, out code);
     }
 }
 
@@ -58,11 +109,18 @@ public sealed partial class DftpClient
     public async Task UnlockAsync(CancellationToken cancellationToken = default)
     {
         _log?.Invoke("SCSI: Sending vendor Unlock (0xC2)");
-        await _scsi.ExecuteCdbAsync(
-            ScsiCdbBuilder.BuildVendorUnlock(),
-            Memory<byte>.Empty,
-            ScsiDataDirection.None,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _scsi.ExecuteCdbAsync(
+                ScsiCdbBuilder.BuildVendorUnlock(),
+                Memory<byte>.Empty,
+                ScsiDataDirection.None,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+        catch (ScsiCommandFailedException ex)
+        {
+            _log?.Invoke($"SCSI: Unlock (0xC2) returned status 0x{ex.StatusCode:X2} ({ex.Message}); continuing to DFTP session.");
+        }
     }
 
     public async Task LockAsync(CancellationToken cancellationToken = default)
@@ -83,7 +141,8 @@ public sealed partial class DftpClient
     }
 
     /// <summary>
-    /// Queries device metadata via DFTP INFO and parses serial, model, firmware, locale, and storage totals.
+    /// Queries device metadata via DFTP INFO (and Version=4 GETS queries) and parses serial, model,
+    /// firmware, locale, storage totals, and battery level/status.
     /// </summary>
     public async Task<ConnectedDevice> GetDeviceInfoAsync(CancellationToken cancellationToken = default)
     {
@@ -91,9 +150,140 @@ public sealed partial class DftpClient
         if (!resp.IsOk)
             throw new IOException($"DFTP INFO failed: {resp.RawMessage}");
 
-        var infoBytes = await ReadDataPayloadAsync(resp.PayloadSize, cancellationToken).ConfigureAwait(false);
-        var infoText = Encoding.UTF8.GetString(infoBytes).TrimEnd('\0');
-        return ParseDeviceInfo(infoText, _scsi.VendorId, _scsi.ProductId);
+        string infoText;
+        if (resp.PayloadSize.HasValue)
+        {
+            var infoBytes = await ReadDataPayloadAsync(resp.PayloadSize, cancellationToken).ConfigureAwait(false);
+            infoText = Encoding.UTF8.GetString(infoBytes).TrimEnd('\0');
+        }
+        else if (!string.IsNullOrWhiteSpace(resp.Body))
+        {
+            infoText = resp.Body;
+        }
+        else
+        {
+            var infoBytes = await ReadDataPayloadAsync(null, cancellationToken).ConfigureAwait(false);
+            infoText = Encoding.UTF8.GetString(infoBytes).TrimEnd('\0');
+        }
+
+        var parsed = ParseDeviceInfo(infoText, _scsi.VendorId, _scsi.ProductId);
+
+        // Version=4 devices return only "Version=4" from INFO and expose device properties via GETS.
+        var serial = await TryGetSettingAsync("SERIAL", cancellationToken).ConfigureAwait(false)
+                     ?? await TryGetSettingAsync("MFG_SERIAL", cancellationToken).ConfigureAwait(false);
+
+        long? totalSpace = long.TryParse(
+            await TryGetSettingAsync("TOTALSPACE", cancellationToken).ConfigureAwait(false),
+            NumberStyles.Integer,
+            CultureInfo.InvariantCulture,
+            out var parsedTotal) && parsedTotal >= 0
+            ? parsedTotal
+            : null;
+
+        long? freeSpace = long.TryParse(
+            await TryGetSettingAsync("FREESPACE", cancellationToken).ConfigureAwait(false),
+            NumberStyles.Integer,
+            CultureInfo.InvariantCulture,
+            out var parsedFree) && parsedFree >= 0
+            ? parsedFree
+            : null;
+
+        var rawLocale = await TryGetSettingAsync("MFG_LOCALE", cancellationToken).ConfigureAwait(false)
+                        ?? await TryGetSettingAsync("LOCALE", cancellationToken).ConfigureAwait(false);
+        var decodedLocale = DecodeLeapFrogLocale(rawLocale);
+
+        int? batteryMv = int.TryParse(
+            await TryGetSettingAsync("BATTERYLEVEL", cancellationToken).ConfigureAwait(false),
+            NumberStyles.Integer,
+            CultureInfo.InvariantCulture,
+            out var parsedMv) && parsedMv >= 0
+            ? parsedMv
+            : null;
+
+        var batteryStatus = await TryGetSettingAsync("BATTERYSTATUS", cancellationToken).ConfigureAwait(false);
+
+        var device = parsed with
+        {
+            Id = !string.IsNullOrWhiteSpace(serial) ? serial : parsed.Id,
+            Locale = !string.IsNullOrWhiteSpace(decodedLocale) ? decodedLocale : parsed.Locale,
+            MemoryTotalBytes = totalSpace ?? parsed.MemoryTotalBytes,
+            MemoryFreeBytes = freeSpace ?? parsed.MemoryFreeBytes,
+            BatteryMillivolts = batteryMv,
+            BatteryStatus = !string.IsNullOrWhiteSpace(batteryStatus) ? batteryStatus : null
+        };
+
+        var batterySummary = device.BatteryMillivolts is { } mv
+            ? $"{mv} mV ({device.BatteryPercent}%{(device.IsBatteryLow ? ", LOW" : string.Empty)}{(string.IsNullOrWhiteSpace(device.BatteryStatus) ? string.Empty : $", {device.BatteryStatus}")})"
+            : "n/a";
+        _log?.Invoke(
+            $"DFTP: Device ready — {device.ModelName} (SN={device.Id}, Locale={device.Locale}, " +
+            $"Free={device.MemoryFreeBytes}/{device.MemoryTotalBytes} B, Battery={batterySummary})");
+
+        return device;
+    }
+
+    /// <summary>
+    /// Queries a single device setting via DFTP GETS (e.g. SERIAL, TOTALSPACE, FREESPACE, MFG_LOCALE, BATTERYLEVEL).
+    /// Returns null cleanly if the command is unsupported or returns an empty/error response.
+    /// </summary>
+    public async Task<string?> TryGetSettingAsync(string key, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        try
+        {
+            var resp = await SendCommandAsync($"GETS {key}", cancellationToken).ConfigureAwait(false);
+            if (!resp.IsOk)
+                return null;
+
+            string bodyText;
+            if (resp.PayloadSize is > 0)
+            {
+                var bytes = await ReadDataPayloadAsync(resp.PayloadSize, cancellationToken).ConfigureAwait(false);
+                bodyText = Encoding.UTF8.GetString(bytes).TrimEnd('\0');
+            }
+            else
+            {
+                bodyText = resp.Body;
+            }
+
+            return ParseSettingValue(bodyText, key);
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException)
+        {
+            _log?.Invoke($"DFTP: GETS {key} skipped ({ex.Message})");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Lists a remote directory via DFTP LIST (e.g. "\books"), returning null if unsupported or unavailable.
+    /// </summary>
+    public async Task<string?> TryListDirectoryAsync(string remotePath, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(remotePath);
+        try
+        {
+            var resp = await SendCommandAsync($"LIST {remotePath}", cancellationToken).ConfigureAwait(false);
+            if (!resp.IsOk)
+            {
+                _log?.Invoke($"DFTP: LIST '{remotePath}' unavailable ({resp.RawMessage})");
+                return null;
+            }
+
+            if (!resp.PayloadSize.HasValue && !string.IsNullOrWhiteSpace(resp.Body))
+                return resp.Body;
+
+            if (resp.PayloadSize == 0)
+                return string.Empty;
+
+            var bytes = await ReadDataPayloadAsync(resp.PayloadSize, cancellationToken).ConfigureAwait(false);
+            return Encoding.UTF8.GetString(bytes).TrimEnd('\0');
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException)
+        {
+            _log?.Invoke($"DFTP: LIST '{remotePath}' failed ({ex.Message})");
+            return null;
+        }
     }
 
     /// <summary>
@@ -105,15 +295,24 @@ public sealed partial class DftpClient
         if (!resp.IsOk)
             throw new IOException($"DFTP RETR '{remotePath}' failed: {resp.RawMessage}");
 
+        if (!resp.PayloadSize.HasValue && !string.IsNullOrWhiteSpace(resp.Body))
+            return Encoding.UTF8.GetBytes(resp.Body);
+
+        if (resp.PayloadSize == 0)
+            return [];
+
         return await ReadDataPayloadAsync(resp.PayloadSize, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Reads \BookManifest (and falls back to \AppManifest) to enumerate installed LeapStart package IDs.
+    /// Reads \BookManifest, \AppManifest, and LIST \books to enumerate installed LeapStart package IDs.
     /// </summary>
     public async Task<IReadOnlyList<string>> GetInstalledPackageIdsAsync(CancellationToken cancellationToken = default)
     {
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var defaultFamily = DeviceFamilyExtensions.TryFromUsbProductId(_scsi.ProductId, out var family)
+            ? family
+            : DeviceFamily.Delo;
 
         foreach (var manifestPath in new[] { @"\BookManifest", @"\AppManifest" })
         {
@@ -121,13 +320,20 @@ public sealed partial class DftpClient
             {
                 var raw = await RetrieveFileAsync(manifestPath, cancellationToken).ConfigureAwait(false);
                 var text = Encoding.UTF8.GetString(raw);
-                foreach (var id in ParsePackageIdsFromManifest(text))
+                foreach (var id in ParsePackageIdsFromManifest(text, defaultFamily))
                     ids.Add(id);
             }
             catch (IOException ex)
             {
                 _log?.Invoke($"DFTP: Manifest '{manifestPath}' unavailable ({ex.Message})");
             }
+        }
+
+        var booksListing = await TryListDirectoryAsync(@"\books", cancellationToken).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(booksListing))
+        {
+            foreach (var id in ParsePackageIdsFromManifest(booksListing, defaultFamily))
+                ids.Add(id);
         }
 
         return ids.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
@@ -368,13 +574,16 @@ public sealed partial class DftpClient
                 : DeviceFamily.Delo;
         }
 
-        var id = Get("SerialNumber", "DeviceID", "Serial", "ID");
+        var id = Get("SerialNumber", "DeviceID", "SERIAL", "MFG_SERIAL", "ID");
         if (string.IsNullOrWhiteSpace(id))
             id = $"LF-{productId:X4}";
 
         var model = Get("ProductName", "Model", "DeviceName");
         if (string.IsNullOrWhiteSpace(model))
             model = family.ToDisplayName();
+
+        var rawLocale = Get("MFG_LOCALE", "Locale", "Language");
+        var locale = DecodeLeapFrogLocale(rawLocale) ?? "en_US";
 
         return new ConnectedDevice
         {
@@ -384,24 +593,136 @@ public sealed partial class DftpClient
             UsbVendorId = vendorId,
             UsbProductId = productId,
             FirmwareVersion = Get("FirmwareVersion", "Firmware", "Version"),
-            Locale = string.IsNullOrWhiteSpace(Get("Locale", "Language")) ? "en_US" : Get("Locale", "Language"),
-            MemoryTotalBytes = GetLong("MemoryTotal", "TotalMemory", "StorageTotal"),
-            MemoryFreeBytes = GetLong("MemoryFree", "FreeMemory", "StorageFree")
+            Locale = locale,
+            MemoryTotalBytes = GetLong("MemoryTotal", "TotalMemory", "StorageTotal", "TOTALSPACE"),
+            MemoryFreeBytes = GetLong("MemoryFree", "FreeMemory", "StorageFree", "FREESPACE")
         };
     }
 
-    public static IReadOnlyList<string> ParsePackageIdsFromManifest(string manifestText)
+    internal static string? ParseSettingValue(string body, string expectedKey)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return null;
+
+        var lines = body.Split(["\r\n", "\n", "\r"], StringSplitOptions.RemoveEmptyEntries);
+        string? fallbackCandidate = null;
+
+        foreach (var rawLine in lines)
+        {
+            var line = rawLine.Trim();
+            if (string.IsNullOrEmpty(line))
+                continue;
+
+            var eqIdx = line.IndexOf('=');
+            var colonIdx = line.IndexOf(':');
+            var sepIdx = eqIdx > 0 ? eqIdx : colonIdx;
+
+            if (sepIdx > 0)
+            {
+                var k = line[..sepIdx].Trim();
+                var value = line[(sepIdx + 1)..].Trim().Trim('"', '\'').Trim();
+                if (string.IsNullOrEmpty(value))
+                    continue;
+
+                if (string.Equals(k, expectedKey, StringComparison.OrdinalIgnoreCase))
+                    return value;
+
+                fallbackCandidate ??= value;
+            }
+            else
+            {
+                var value = line.Trim('"', '\'').Trim();
+                if (!string.IsNullOrEmpty(value))
+                    fallbackCandidate ??= value;
+            }
+        }
+
+        return fallbackCandidate;
+    }
+
+    /// <summary>
+    /// Decodes LeapFrog MFG_LOCALE hex identifiers (e.g. "0x00300404" -> "en_GB") or normalizes existing locale codes.
+    /// </summary>
+    public static string? DecodeLeapFrogLocale(string? rawLocale)
+    {
+        if (string.IsNullOrWhiteSpace(rawLocale))
+            return null;
+
+        var trimmed = rawLocale.Trim().Trim('"', '\'').Trim();
+        if (string.IsNullOrEmpty(trimmed))
+            return null;
+
+        if (trimmed.Length == 5 && (trimmed[2] == '_' || trimmed[2] == '-') &&
+            char.IsAsciiLetter(trimmed[0]) && char.IsAsciiLetter(trimmed[1]) &&
+            char.IsAsciiLetter(trimmed[3]) && char.IsAsciiLetter(trimmed[4]))
+        {
+            return $"{char.ToLowerInvariant(trimmed[0])}{char.ToLowerInvariant(trimmed[1])}_{char.ToUpperInvariant(trimmed[3])}{char.ToUpperInvariant(trimmed[4])}";
+        }
+
+        var hex = trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+            ? trimmed[2..]
+            : trimmed;
+
+        if (hex.Length is >= 3 and <= 8 && hex.All(Uri.IsHexDigit))
+        {
+            var code4 = hex.PadLeft(4, '0')[^4..].ToLowerInvariant();
+            return code4 switch
+            {
+                "0401" => "en_US",
+                "0402" => "en_CA",
+                "0404" => "en_GB",
+                "0c02" => "fr_CA",
+                "0c06" => "fr_FR",
+                "0803" => "es_MX",
+                "0805" => "es_ES",
+                "1007" => "de_DE",
+                _ => trimmed
+            };
+        }
+
+        return trimmed;
+    }
+
+    public static IReadOnlyList<string> ParsePackageIdsFromManifest(
+        string manifestText,
+        DeviceFamily defaultFamily = DeviceFamily.Delo)
     {
         if (string.IsNullOrWhiteSpace(manifestText))
             return [];
 
-        var matches = PackageIdRegex().Matches(manifestText);
-        return matches
-            .Select(m => m.Value.ToUpperInvariant().Replace("-0X", "-0x", StringComparison.Ordinal))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        var ids = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddUnique(string id)
+        {
+            if (seen.Add(id))
+                ids.Add(id);
+        }
+
+        // Extract explicit full IDs first and scrub them so inner 8-hex segments are not re-emitted under defaultFamily.
+        var remaining = PackageIdRegex().Replace(manifestText, match =>
+        {
+            var normalized = match.Value.ToUpperInvariant().Replace("-0X", "-0x", StringComparison.Ordinal);
+            AddUnique(normalized);
+            return " ";
+        });
+
+        var prefix = defaultFamily.ToPackagePrefix();
+        foreach (Match match in BareHexPackageIdRegex().Matches(remaining))
+        {
+            var hex = match.Groups[1].Value.ToUpperInvariant();
+            if (hex is "00000000" or "FFFFFFFF")
+                continue;
+
+            AddUnique($"{prefix}-0x{hex}-000000");
+        }
+
+        return ids;
     }
 
     [GeneratedRegex(@"\b(?:DELO|HOLO|HLO2|LSSB)-0x[0-9A-Fa-f]{8}-[0-9A-Fa-f]{6}\b", RegexOptions.IgnoreCase)]
     private static partial Regex PackageIdRegex();
+
+    [GeneratedRegex(@"(?<![0-9A-Za-z])(?:0x)?([0-9A-Fa-f]{8})(?![0-9A-Za-z])", RegexOptions.IgnoreCase)]
+    private static partial Regex BareHexPackageIdRegex();
 }

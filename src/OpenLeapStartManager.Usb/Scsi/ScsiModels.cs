@@ -13,6 +13,15 @@ public enum ScsiDataDirection : byte
 }
 
 /// <summary>
+/// Exception thrown when a SCSI command completes transport but returns a non-zero SCSI/CSW status byte.
+/// </summary>
+public sealed class ScsiCommandFailedException(byte opcode, byte statusCode, string message) : IOException(message)
+{
+    public byte Opcode { get; } = opcode;
+    public byte StatusCode { get; } = statusCode;
+}
+
+/// <summary>
 /// Low-level SCSI command transport abstraction (implemented by LibUsb Bulk-Only Transport and testable fakes).
 /// </summary>
 public interface IScsiTransport : IAsyncDisposable

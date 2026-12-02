@@ -55,6 +55,9 @@ public class CatalogSyncServiceTests : IDisposable
                 return resp;
             }
 
+            if (url.EndsWith("DELO-0x0042001E-000000.lf3", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+
             if (url.EndsWith("DELO-0x0042001E-000000.lf2", StringComparison.Ordinal))
             {
                 var resp = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(lf2Bytes) };
@@ -125,6 +128,99 @@ public class CatalogSyncServiceTests : IDisposable
         Assert.Equal(0, summary.Downloaded);
         Assert.Equal(1, summary.Failed);
         Assert.Single(summary.Errors);
+    }
+
+    [Fact]
+    public async Task DownloadMissingPackages_FailsFastOn403WhenNoCookieProvided()
+    {
+        var requestCount = 0;
+        var handler = new StubHttpMessageHandler(_ =>
+        {
+            Interlocked.Increment(ref requestCount);
+            return new HttpResponseMessage(HttpStatusCode.Forbidden);
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var archive = new LocalBookArchive(_tempRoot);
+        await archive.UpsertCatalogPackagesAsync([
+            new BookPackage { Id = "DELO-0x00420001-000000", Family = DeviceFamily.Delo, Title = "B1", DeviceSizeBytes = 100 },
+            new BookPackage { Id = "DELO-0x00420002-000000", Family = DeviceFamily.Delo, Title = "B2", DeviceSizeBytes = 100 },
+            new BookPackage { Id = "DELO-0x00420003-000000", Family = DeviceFamily.Delo, Title = "B3", DeviceSizeBytes = 100 }
+        ]);
+
+        var sync = new CatalogSyncService(httpClient, archive, maxRetries: 1);
+        var summary = await sync.DownloadMissingPackagesAsync(maxConcurrency: 1);
+
+        Assert.True(summary.AuthenticationRequired);
+        Assert.Equal(0, summary.Downloaded);
+        Assert.Equal(1, requestCount); // Stopped after the very first 403
+    }
+
+    [Fact]
+    public async Task DownloadMissingPackages_RefreshesCookieOnceOn403AndSucceeds()
+    {
+        var lf3Bytes = Encoding.UTF8.GetBytes("decrypted-ready-lf3-after-cookie-refresh");
+        var lf3Md5 = Convert.ToHexStringLower(MD5.HashData(lf3Bytes));
+        var lf3Sha1 = Convert.ToHexStringLower(SHA1.HashData(lf3Bytes));
+
+        var refreshCalls = 0;
+        var seenCookies = new List<string?>();
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var cookie = req.Headers.TryGetValues("Cookie", out var vals) ? vals.SingleOrDefault() : null;
+            seenCookies.Add(cookie);
+
+            if (cookie == "CloudFront-Policy=expired")
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+
+            if (cookie == "CloudFront-Policy=fresh")
+            {
+                var resp = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(lf3Bytes) };
+                resp.Headers.ETag = new EntityTagHeaderValue($"\"{lf3Md5}\"");
+                return resp;
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var archive = new LocalBookArchive(_tempRoot);
+        await archive.UpsertCatalogPackagesAsync([
+            new BookPackage
+            {
+                Id = "DELO-0x0042001D-000000",
+                Family = DeviceFamily.Delo,
+                Title = "Refreshed Book",
+                DeviceSizeBytes = 100
+            }
+        ]);
+
+        var sync = new CatalogSyncService(httpClient, archive, maxRetries: 1);
+        var summary = await sync.DownloadMissingPackagesAsync(
+            DeviceFamily.Delo,
+            maxConcurrency: 1,
+            cookieHeaderProvider: (forceRefresh, _) =>
+            {
+                if (forceRefresh)
+                {
+                    refreshCalls++;
+                    return Task.FromResult<string?>("CloudFront-Policy=fresh");
+                }
+
+                return Task.FromResult<string?>("CloudFront-Policy=expired");
+            });
+
+        Assert.False(summary.AuthenticationRequired);
+        Assert.Equal(1, summary.Downloaded);
+        Assert.Equal(0, summary.Failed);
+        Assert.Equal(1, refreshCalls);
+        Assert.Equal(["CloudFront-Policy=expired", "CloudFront-Policy=fresh"], seenCookies);
+
+        var downloadedBook = await archive.FindByIdAsync("DELO-0x0042001D-000000");
+        Assert.NotNull(downloadedBook);
+        Assert.Equal(lf3Sha1, downloadedBook.Sha1);
+        Assert.True(File.Exists(downloadedBook.LocalFilePath));
     }
 
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler

@@ -32,6 +32,38 @@ public sealed record ConnectedDevice
     /// <summary>Currently available free storage on the device in bytes.</summary>
     public long MemoryFreeBytes { get; init; }
 
+    /// <summary>Battery reading in millivolts reported via DFTP GETS BATTERYLEVEL, if available.</summary>
+    public int? BatteryMillivolts { get; init; }
+
+    /// <summary>Optional battery status string reported via DFTP GETS BATTERYSTATUS.</summary>
+    public string? BatteryStatus { get; init; }
+
     /// <summary>Currently used storage on the device in bytes.</summary>
     public long MemoryUsedBytes => Math.Max(0L, MemoryTotalBytes - MemoryFreeBytes);
+
+    /// <summary>Minimum acceptable battery level (in mV) before the device warns of low battery.</summary>
+    public int LowBatteryThresholdMillivolts => Family == DeviceFamily.Hlo2 ? 3020 : 2150;
+
+    /// <summary>Nominal full battery level (in mV) used to estimate battery percentage.</summary>
+    public int FullBatteryLevelMillivolts => Family == DeviceFamily.Hlo2 ? 3360 : 2510;
+
+    /// <summary>True when a battery reading was reported and is at or below the device's low-battery threshold.</summary>
+    public bool IsBatteryLow => BatteryMillivolts is { } mv && mv <= LowBatteryThresholdMillivolts;
+
+    /// <summary>Estimated remaining battery percentage mapped between low-battery cutoff and nominal full level.</summary>
+    public int? BatteryPercent
+    {
+        get
+        {
+            if (BatteryMillivolts is not { } mv)
+                return null;
+
+            var span = FullBatteryLevelMillivolts - LowBatteryThresholdMillivolts;
+            if (span <= 0)
+                return null;
+
+            var pct = (int)Math.Round((mv - LowBatteryThresholdMillivolts) * 100.0 / span, MidpointRounding.AwayFromZero);
+            return Math.Clamp(pct, 0, 100);
+        }
+    }
 }

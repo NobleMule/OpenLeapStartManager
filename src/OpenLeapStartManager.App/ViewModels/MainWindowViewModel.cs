@@ -11,10 +11,11 @@ namespace OpenLeapStartManager.App.ViewModels;
 
 public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
 {
-    private readonly HttpClient _httpClient = new();
+    private readonly HttpClient _httpClient = new(new SocketsHttpHandler { UseCookies = false });
     private readonly LocalBookArchive _archive;
     private readonly CatalogSyncService _catalogSync;
     private readonly LeapFrogUpdateChecker _updateChecker;
+    private readonly LeapFrogAuthClient _authClient;
     private readonly IDeviceTransport _transport;
     private readonly BatchSyncQueue _queue = new();
     private readonly BatchExecutionPipeline _pipeline;
@@ -47,8 +48,17 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _librarySearchText = string.Empty;
     [ObservableProperty] private string _archiveSearchText = string.Empty;
     [ObservableProperty] private string _selectedArchiveFamilyFilter = "All";
+    [ObservableProperty] private string _loginEmail = string.Empty;
+    [ObservableProperty] private string _loginPassword = string.Empty;
+    [ObservableProperty] private bool _isSignedIn;
+    [ObservableProperty] private string _signedInEmail = string.Empty;
+    [ObservableProperty] private string _authStatusText = "Not signed in. Sign in with your LeapFrog account to download books directly.";
     [ObservableProperty] private string _archiveStatsText = "0 books in catalog · 0 downloaded offline";
     [ObservableProperty] private string _updateStatusText = "Click 'Check for Official Updates' to query LeapFrog's version dictionary.";
+    [ObservableProperty] private string _batteryBadgeText = string.Empty;
+    [ObservableProperty] private bool _hasBatteryReading;
+    [ObservableProperty] private bool _isBatteryLow;
+    [ObservableProperty] private string _batteryWarningText = string.Empty;
 
     public string ArchiveFolderPath => _archive.ArchiveRootPath;
 
@@ -56,9 +66,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         LocalBookArchive? archive = null,
         IDeviceTransport? transport = null)
     {
+        _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", LeapFrogEndpoints.DefaultUserAgent);
         _archive = archive ?? new LocalBookArchive();
         _catalogSync = new CatalogSyncService(_httpClient, _archive);
         _updateChecker = new LeapFrogUpdateChecker(_httpClient);
+        _authClient = new LeapFrogAuthClient(_httpClient);
         _transport = transport ?? new LeapStartDeviceTransport(log: AppendLog);
         _pipeline = new BatchExecutionPipeline(_transport);
 
@@ -103,12 +115,15 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             IsConnected = true;
             DeviceBadgeText = $"{device.ModelName} ({device.Family.ToPackagePrefix()})";
             DeviceSubtext = $"ID: {device.Id} · Firmware: {(string.IsNullOrWhiteSpace(device.FirmwareVersion) ? "—" : device.FirmwareVersion)} · Locale: {device.Locale}";
+            UpdateBatteryIndicators(device);
 
             _queue.ResetForDevice(device, installedIds);
             RebuildDeviceAndLibraryLists();
             RefreshQueueIndicators();
 
-            StatusMessage = $"Connected to {device.ModelName} ({installedIds.Count} books installed).";
+            StatusMessage = device.IsBatteryLow
+                ? $"Connected to {device.ModelName} ({installedIds.Count} books installed) · Low battery warning."
+                : $"Connected to {device.ModelName} ({installedIds.Count} books installed).";
         }
         catch (Exception ex)
         {
@@ -116,6 +131,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             ConnectedDevice = null;
             DeviceBadgeText = "No Device Connected";
             DeviceSubtext = "Plug in a LeapStart via USB and click Connect.";
+            UpdateBatteryIndicators(null);
             StatusMessage = $"Connection failed: {ex.Message}";
             AppendLog($"Connect failed: {ex.Message}");
         }
@@ -137,6 +153,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             ConnectedDevice = null;
             DeviceBadgeText = "No Device Connected";
             DeviceSubtext = "Plug in a LeapStart via USB and click Connect.";
+            UpdateBatteryIndicators(null);
             _queue.ResetForDevice(null);
             RebuildDeviceAndLibraryLists();
             RefreshQueueIndicators();
@@ -156,6 +173,38 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         RefreshQueueIndicators();
     }
 
+    private void UpdateBatteryIndicators(ConnectedDevice? device)
+    {
+        if (device?.BatteryMillivolts is not { } mv)
+        {
+            HasBatteryReading = false;
+            IsBatteryLow = false;
+            BatteryBadgeText = string.Empty;
+            BatteryWarningText = string.Empty;
+            return;
+        }
+
+        HasBatteryReading = true;
+        IsBatteryLow = device.IsBatteryLow;
+        var voltsText = $"{mv / 1000.0:0.00}V";
+        var pctText = device.BatteryPercent is { } pct ? $"{pct}%" : $"{mv} mV";
+        BatteryBadgeText = device.IsBatteryLow
+            ? $"Battery Low: {pctText} ({voltsText})"
+            : $"Battery: {pctText} ({voltsText})";
+
+        if (device.IsBatteryLow)
+        {
+            var cutoffVolts = device.LowBatteryThresholdMillivolts / 1000.0;
+            BatteryWarningText =
+                $"Battery too low ({voltsText} <= {cutoffVolts:0.00}V threshold). " +
+                "Install fresh batteries before installing or removing books to avoid corrupting device storage.";
+        }
+        else
+        {
+            BatteryWarningText = string.Empty;
+        }
+    }
+
     [RelayCommand]
     private async Task ApplyBatchAsync()
     {
@@ -172,6 +221,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
             var result = await _pipeline.ExecuteAsync(_queue, progress, ct);
             ConnectedDevice = result.UpdatedDevice;
+            UpdateBatteryIndicators(result.UpdatedDevice);
             RebuildDeviceAndLibraryLists();
             RefreshQueueIndicators();
 
@@ -268,9 +318,73 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     }
 
     [RelayCommand]
+    private async Task SignInAsync()
+    {
+        if (IsBusy) return;
+
+        var email = LoginEmail.Trim();
+        var password = LoginPassword;
+        if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(password))
+        {
+            StatusMessage = "Enter your LeapFrog account email and password.";
+            AuthStatusText = StatusMessage;
+            return;
+        }
+
+        BeginOperation("Signing in to LeapFrog...");
+        try
+        {
+            var ct = _activeOperationCts!.Token;
+            var session = await _authClient.SignInAsync(email, password, ct);
+
+            LoginPassword = string.Empty;
+            IsSignedIn = true;
+            SignedInEmail = session.Email;
+            AuthStatusText = $"Signed in as {session.Email} · CloudFront download session active";
+            StatusMessage = $"Signed in to LeapFrog as {session.Email}. Ready to download missing books.";
+            AppendLog($"Signed in to LeapFrog as {session.Email} (CloudFront download cookies acquired).");
+        }
+        catch (OperationCanceledException)
+        {
+            StatusMessage = "LeapFrog sign-in cancelled.";
+        }
+        catch (Exception ex)
+        {
+            IsSignedIn = false;
+            SignedInEmail = string.Empty;
+            AuthStatusText = $"Sign-in failed: {ex.Message}";
+            StatusMessage = AuthStatusText;
+            AppendLog($"LeapFrog sign-in failed: {ex.Message}");
+        }
+        finally
+        {
+            EndOperation();
+        }
+    }
+
+    [RelayCommand]
+    private void SignOut()
+    {
+        _authClient.SignOut();
+        IsSignedIn = false;
+        SignedInEmail = string.Empty;
+        LoginPassword = string.Empty;
+        AuthStatusText = "Signed out. Sign in with your LeapFrog account to download books directly.";
+        StatusMessage = "Signed out of LeapFrog.";
+        AppendLog("Signed out of LeapFrog session.");
+    }
+
+    [RelayCommand]
     private async Task DownloadAllMissingBooksAsync()
     {
         if (IsBusy) return;
+
+        if (!_authClient.IsSignedIn)
+        {
+            StatusMessage = "Sign in to your LeapFrog account in the panel above to download books directly, or use 'Import from LeapFrog Connect Cache'.";
+            return;
+        }
+
         BeginOperation("Preparing to download missing .lf2/.lf3 book packages...");
         try
         {
@@ -292,9 +406,32 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
                     : $"[{p.CompletedPackages}/{p.TotalPackages}] {p.PackageId}";
             });
 
-            var summary = await _catalogSync.DownloadMissingPackagesAsync(progress: progress, cancellationToken: ct);
+            var summary = await _catalogSync.DownloadMissingPackagesAsync(
+                progress: progress,
+                cancellationToken: ct,
+                cookieHeaderProvider: async (forceRefresh, token) =>
+                {
+                    if (forceRefresh)
+                        AppendLog("Refreshing LeapFrog download session cookies...");
+                    return await _authClient.GetValidCookieHeaderAsync(forceRefresh, token);
+                });
             await LoadLocalCatalogAsync();
-            StatusMessage = $"Bulk download finished: {summary.Downloaded} downloaded, {summary.Skipped} already local, {summary.Failed} failed.";
+
+            if (summary.AuthenticationRequired)
+            {
+                IsSignedIn = _authClient.IsSignedIn;
+                StatusMessage = _authClient.IsSignedIn
+                    ? $"Download stopped on repeated HTTP 403 responses ({summary.Downloaded} downloaded, {summary.Failed} failed). Your account may not have entitlement for those packages — check Diagnostics."
+                    : "LeapFrog session expired or rejected (HTTP 403). Please sign in again and retry.";
+                if (!_authClient.IsSignedIn)
+                    AuthStatusText = "Session expired. Please sign in again.";
+                AppendLog(StatusMessage);
+            }
+            else
+            {
+                StatusMessage = $"Bulk download finished: {summary.Downloaded} downloaded, {summary.Skipped} already local, {summary.Failed} failed.";
+            }
+
             foreach (var err in summary.Errors.Take(20))
                 AppendLog($"Download error: {err}");
         }
@@ -499,6 +636,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         _activeOperationCts?.Cancel();
         _activeOperationCts?.Dispose();
         await _transport.DisposeAsync();
+        _authClient.Dispose();
         _httpClient.Dispose();
     }
 }

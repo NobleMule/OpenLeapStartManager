@@ -54,6 +54,14 @@
                             <Border Padding="8,3" CornerRadius="12" Background="#263B82F6">
                                 <TextBlock Text="{Binding DeviceBadgeText}" FontSize="12" FontWeight="SemiBold" />
                             </Border>
+                            <Panel IsVisible="{Binding HasBatteryReading}">
+                                <Border IsVisible="{Binding !IsBatteryLow}" Padding="8,3" CornerRadius="12" Background="#2622C55E">
+                                    <TextBlock Text="{Binding BatteryBadgeText}" FontSize="12" FontWeight="SemiBold" />
+                                </Border>
+                                <Border IsVisible="{Binding IsBatteryLow}" Padding="8,3" CornerRadius="12" Background="#26EF4444">
+                                    <TextBlock Text="{Binding BatteryBadgeText}" FontSize="12" FontWeight="SemiBold" />
+                                </Border>
+                            </Panel>
                         </StackPanel>
                         <TextBlock Text="{Binding DeviceSubtext}" FontSize="12" Opacity="0.75" />
                     </StackPanel>
@@ -113,6 +121,15 @@
                         <TextBlock Text="{Binding StorageBar.WarningText}" FontSize="12" FontWeight="Medium" TextWrapping="Wrap" />
                     </Border>
                 </StackPanel>
+
+                <Border IsVisible="{Binding IsBatteryLow}"
+                        Padding="10,6"
+                        CornerRadius="6"
+                        Background="#26EF4444"
+                        BorderBrush="#99EF4444"
+                        BorderThickness="1">
+                    <TextBlock Text="{Binding BatteryWarningText}" FontSize="12" FontWeight="Medium" TextWrapping="Wrap" />
+                </Border>
             </StackPanel>
         </Border>
 
@@ -171,7 +188,7 @@
 
                     <!-- Left: Full Catalog & Bulk Downloader -->
                     <Border Grid.Column="0" Padding="12" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
-                        <Grid RowDefinitions="Auto,Auto,Auto,*" RowSpacing="8">
+                        <Grid RowDefinitions="Auto,Auto,Auto,Auto,*" RowSpacing="8">
                             <StackPanel Grid.Row="0" Spacing="4">
                                 <TextBlock Text="Offline Book Archive" FontWeight="SemiBold" FontSize="15" />
                                 <TextBlock Text="{Binding ArchiveStatsText}" FontSize="12" Opacity="0.8" />
@@ -193,7 +210,54 @@
                                         IsEnabled="{Binding !IsBusy}" />
                             </WrapPanel>
 
-                            <Grid Grid.Row="2" ColumnDefinitions="130,*" ColumnSpacing="8">
+                            <Border Grid.Row="2"
+                                    Padding="10"
+                                    CornerRadius="6"
+                                    BorderThickness="1"
+                                    BorderBrush="#33888888"
+                                    Background="#0A888888">
+                                <Panel>
+                                    <StackPanel IsVisible="{Binding !IsSignedIn}" Spacing="6">
+                                        <Grid ColumnDefinitions="*,*,Auto" ColumnSpacing="8">
+                                            <TextBox Grid.Column="0"
+                                                     PlaceholderText="LeapFrog account email"
+                                                     Text="{Binding LoginEmail}"
+                                                     IsEnabled="{Binding !IsBusy}" />
+                                            <TextBox Grid.Column="1"
+                                                     PlaceholderText="Password"
+                                                     Text="{Binding LoginPassword}"
+                                                     PasswordChar="•"
+                                                     IsEnabled="{Binding !IsBusy}" />
+                                            <Button Grid.Column="2"
+                                                    Content="Sign In"
+                                                    Command="{Binding SignInCommand}"
+                                                    IsEnabled="{Binding !IsBusy}"
+                                                    Classes="accent" />
+                                        </Grid>
+                                        <TextBlock Text="{Binding AuthStatusText}"
+                                                   FontSize="11"
+                                                   Opacity="0.75"
+                                                   TextWrapping="Wrap" />
+                                    </StackPanel>
+
+                                    <Grid IsVisible="{Binding IsSignedIn}"
+                                          ColumnDefinitions="*,Auto"
+                                          ColumnSpacing="8">
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{Binding AuthStatusText}"
+                                                   FontSize="12"
+                                                   FontWeight="Medium"
+                                                   VerticalAlignment="Center"
+                                                   TextTrimming="CharacterEllipsis" />
+                                        <Button Grid.Column="1"
+                                                Content="Sign Out"
+                                                Command="{Binding SignOutCommand}"
+                                                IsEnabled="{Binding !IsBusy}" />
+                                    </Grid>
+                                </Panel>
+                            </Border>
+
+                            <Grid Grid.Row="3" ColumnDefinitions="130,*" ColumnSpacing="8">
                                 <ComboBox Grid.Column="0"
                                           ItemsSource="{Binding FamilyFilterOptions}"
                                           SelectedItem="{Binding SelectedArchiveFamilyFilter}"
@@ -201,7 +265,7 @@
                                 <TextBox Grid.Column="1" PlaceholderText="Search full catalog..." Text="{Binding ArchiveSearchText}" />
                             </Grid>
 
-                            <ListBox Grid.Row="3"
+                            <ListBox Grid.Row="4"
                                      ItemsSource="{Binding ArchiveBooks}"
                                      ItemTemplate="{StaticResource BookRowTemplate}" />
                         </Grid>

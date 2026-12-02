@@ -11,6 +11,10 @@ public static class LeapFrogEndpoints
 {
     public const string CatalogBaseUrl = "https://lfccontent2.leapfrog.com/lfb_we/LeapStart/DevManagement/";
     public const string PackageBaseUrl = "https://digitalcontent.leapfrog.com/secure/";
+    public const string RestServicesBaseUrl = "https://secservices.leapfrog.com/rest/v1";
+    public const string SsoEndpointUrl = "https://secservices.leapfrog.com/rest/v1/sso";
+    public const string DefaultCallerId = "88f6a91c-0168-4a8c-b750-543f6561efd6";
+    public const string DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 OpenLeapStartManager/0.1";
     public const string WindowsVersionDictionaryUrl = "https://lfd.leapfrog.com/lfb/en/pc/pcversiondictionary.xml";
     public const string MacIntelVersionDictionaryUrl = "https://lfd.leapfrog.com/lfb/en/mac/macversiondictionary.xml";
     public const string MacArmVersionDictionaryUrl = "https://lfd.leapfrog.com/lfb_arm/en/mac/macversiondictionary.xml";

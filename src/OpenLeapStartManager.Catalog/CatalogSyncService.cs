@@ -22,7 +22,8 @@ public sealed record BulkDownloadSummary(
     int Downloaded,
     int Skipped,
     int Failed,
-    IReadOnlyList<string> Errors);
+    IReadOnlyList<string> Errors,
+    bool AuthenticationRequired = false);
 
 /// <summary>
 /// Synchronizes LeapFrog DevManagement catalogs, cover PNGs, and .lf2/.lf3 book packages
@@ -173,12 +174,16 @@ public sealed class CatalogSyncService
 
     /// <summary>
     /// Downloads all missing .lf3 (falling back to .lf2) book packages with retry and SHA-1 / ETag verification.
+    /// Supply <paramref name="cookieHeader"/> or <paramref name="cookieHeaderProvider"/> when downloading
+    /// from LeapFrog's authenticated CloudFront distribution.
     /// </summary>
     public async Task<BulkDownloadSummary> DownloadMissingPackagesAsync(
         DeviceFamily? family = null,
         int maxConcurrency = 3,
         IProgress<PackageDownloadProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+        string? cookieHeader = null,
+        CancellationToken cancellationToken = default,
+        Func<bool, CancellationToken, Task<string?>>? cookieHeaderProvider = null)
     {
         var catalog = await _archive.GetCatalogAsync(family, cancellationToken).ConfigureAwait(false);
         var missing = catalog
@@ -191,50 +196,122 @@ public sealed class CatalogSyncService
         var downloaded = 0;
         var failed = 0;
         var completed = 0;
+        var consecutiveForbidden = 0;
+        var authRequired = false;
         var errors = new List<string>();
         var errorLock = new object();
 
+        using var authAbortCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var semaphore = new SemaphoreSlim(Math.Max(1, maxConcurrency));
 
         var tasks = missing.Select(async book =>
         {
-            await semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await semaphore.WaitAsync(authAbortCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (authRequired && !cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
             try
             {
                 var success = false;
+                var sawForbidden = false;
+                var refreshedThisBook = false;
+                var hasAuthContext = cookieHeaderProvider is not null || !string.IsNullOrWhiteSpace(cookieHeader);
                 string? lastError = null;
+
+                void ReportBytes(long bytesDone, long? bytesTotal) =>
+                    progress?.Report(new PackageDownloadProgress(
+                        Volatile.Read(ref completed),
+                        missing.Count,
+                        book.Id,
+                        bytesDone,
+                        bytesTotal));
 
                 foreach (var ext in new[] { ".lf3", ".lf2" })
                 {
                     var url = LeapFrogEndpoints.GetPackageDownloadUrl(book.Id, ext);
                     var destPath = _archive.GetPackageFilePath(book.Family, book.Id, ext);
 
-                    var (ok, notFound, sha1, length, error) = await TryDownloadVerifiedPackageAsync(
+                    string? activeCookie;
+                    try
+                    {
+                        activeCookie = cookieHeaderProvider is not null
+                            ? await cookieHeaderProvider(false, authAbortCts.Token).ConfigureAwait(false)
+                            : cookieHeader;
+                    }
+                    catch (LeapFrogAuthenticationException ex)
+                    {
+                        lastError = ex.Message;
+                        sawForbidden = true;
+                        authRequired = true;
+                        await authAbortCts.CancelAsync().ConfigureAwait(false);
+                        break;
+                    }
+
+                    hasAuthContext = cookieHeaderProvider is not null || !string.IsNullOrWhiteSpace(activeCookie);
+
+                    var (ok, notFound, forbidden, sha1, length, error) = await TryDownloadVerifiedPackageAsync(
                         book.Id,
                         url,
                         destPath,
                         book.Sha1,
-                        (bytesDone, bytesTotal) =>
+                        activeCookie,
+                        ReportBytes,
+                        authAbortCts.Token).ConfigureAwait(false);
+
+                    if (forbidden && cookieHeaderProvider is not null && !refreshedThisBook)
+                    {
+                        refreshedThisBook = true;
+                        string? refreshedCookie;
+                        try
                         {
-                            progress?.Report(new PackageDownloadProgress(
-                                Volatile.Read(ref completed),
-                                missing.Count,
+                            refreshedCookie = await cookieHeaderProvider(true, authAbortCts.Token).ConfigureAwait(false);
+                        }
+                        catch (LeapFrogAuthenticationException ex)
+                        {
+                            lastError = ex.Message;
+                            sawForbidden = true;
+                            authRequired = true;
+                            await authAbortCts.CancelAsync().ConfigureAwait(false);
+                            break;
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(refreshedCookie))
+                        {
+                            (ok, notFound, forbidden, sha1, length, error) = await TryDownloadVerifiedPackageAsync(
                                 book.Id,
-                                bytesDone,
-                                bytesTotal));
-                        },
-                        cancellationToken).ConfigureAwait(false);
+                                url,
+                                destPath,
+                                book.Sha1,
+                                refreshedCookie,
+                                ReportBytes,
+                                authAbortCts.Token).ConfigureAwait(false);
+                        }
+                    }
 
                     if (ok)
                     {
                         await _archive.RecordLocalPackageAsync(book.Id, destPath, length, sha1, cancellationToken).ConfigureAwait(false);
+                        Interlocked.Exchange(ref consecutiveForbidden, 0);
                         Interlocked.Increment(ref downloaded);
                         success = true;
                         break;
                     }
 
                     lastError = error;
-                    if (!notFound)
+                    if (forbidden)
+                    {
+                        sawForbidden = true;
+                        // If no auth context was provided, fail fast on 403 rather than hammering the server
+                        if (!hasAuthContext)
+                            break;
+                    }
+
+                    if (!notFound && !forbidden)
                         break;
                 }
 
@@ -245,10 +322,25 @@ public sealed class CatalogSyncService
                     {
                         errors.Add($"{book.Id}: {lastError ?? "Download failed"}");
                     }
+
+                    if (sawForbidden)
+                    {
+                        var streak = Interlocked.Increment(ref consecutiveForbidden);
+                        var threshold = hasAuthContext ? 5 : 1;
+                        if (streak >= threshold)
+                        {
+                            authRequired = true;
+                            await authAbortCts.CancelAsync().ConfigureAwait(false);
+                        }
+                    }
                 }
 
                 var done = Interlocked.Increment(ref completed);
                 progress?.Report(new PackageDownloadProgress(done, missing.Count, book.Id, 0, null));
+            }
+            catch (OperationCanceledException) when (authRequired && !cancellationToken.IsCancellationRequested)
+            {
+                // Aborted cleanly after detecting CloudFront 403 authentication requirement.
             }
             finally
             {
@@ -263,14 +355,16 @@ public sealed class CatalogSyncService
             Downloaded: downloaded,
             Skipped: catalog.Count - missing.Count,
             Failed: failed,
-            Errors: errors);
+            Errors: errors,
+            AuthenticationRequired: authRequired);
     }
 
-    private async Task<(bool Ok, bool NotFound, string Sha1, long Length, string? Error)> TryDownloadVerifiedPackageAsync(
+    private async Task<(bool Ok, bool NotFound, bool Forbidden, string Sha1, long Length, string? Error)> TryDownloadVerifiedPackageAsync(
         string packageId,
         string url,
         string destPath,
         string? expectedSha1,
+        string? cookieHeader,
         Action<long, long?> onBytes,
         CancellationToken cancellationToken)
     {
@@ -284,12 +378,19 @@ public sealed class CatalogSyncService
 
             try
             {
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                if (!string.IsNullOrWhiteSpace(cookieHeader))
+                    request.Headers.TryAddWithoutValidation("Cookie", cookieHeader.Trim());
+
                 using var response = await _httpClient
-                    .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                     .ConfigureAwait(false);
 
-                if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Forbidden)
-                    return (false, true, string.Empty, 0L, $"HTTP {(int)response.StatusCode} ({response.StatusCode})");
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                    return (false, true, false, string.Empty, 0L, "HTTP 404 (NotFound)");
+
+                if (response.StatusCode == HttpStatusCode.Forbidden)
+                    return (false, false, true, string.Empty, 0L, "HTTP 403 (Forbidden — LeapFrog session cookies required)");
 
                 response.EnsureSuccessStatusCode();
 
@@ -341,7 +442,7 @@ public sealed class CatalogSyncService
                 }
 
                 File.Move(partPath, destPath, overwrite: true);
-                return (true, false, actualSha1, totalRead, null);
+                return (true, false, false, actualSha1, totalRead, null);
             }
             catch (OperationCanceledException)
             {
@@ -360,7 +461,7 @@ public sealed class CatalogSyncService
             }
         }
 
-        return (false, false, string.Empty, 0L, lastError ?? $"Failed to download {packageId}");
+        return (false, false, false, string.Empty, 0L, lastError ?? $"Failed to download {packageId}");
     }
 
     private async Task<string?> FetchStringOrNullOnNotFoundAsync(string url, CancellationToken cancellationToken)

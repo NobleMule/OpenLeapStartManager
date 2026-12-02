@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
@@ -7,10 +8,9 @@ using OpenLeapStartManager.Core.Models;
 namespace OpenLeapStartManager.Usb.Scsi;
 
 /// <summary>
-/// Windows fallback SCSI transport using IOCTL_SCSI_PASS_THROUGH_DIRECT over the standard
-/// Windows USB Mass Storage driver (USBSTOR), so LeapStart devices work without Zadig/WinUSB.
+/// Windows fallback SCSI transport using FSCTL_LOCK_VOLUME and buffered IOCTL_SCSI_PASS_THROUGH
+/// over the standard Windows USB Mass Storage driver (USBSTOR), matching LeapStart_Plugin.exe.
 /// </summary>
-[SupportedOSPlatform("windows")]
 public sealed class WindowsScsiPassThroughTransport : IScsiTransport
 {
     private const uint GenericRead = 0x80000000;
@@ -19,11 +19,15 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
     private const uint FileShareWrite = 0x00000002;
     private const uint OpenExisting = 3;
 
-    private const uint IoctlScsiPassThroughDirect = 0x0004D014;
+    private const uint IoctlScsiPassThrough = 0x0004D004;
     private const uint IoctlStorageQueryProperty = 0x002D1400;
+    private const uint FsctlLockVolume = 0x00090018;
+    private const uint FsctlUnlockVolume = 0x0009001C;
+    private const byte SenseBufferLength = 32;
 
     private readonly SafeFileHandle _handle;
     private readonly SemaphoreSlim _ioGate = new(1, 1);
+    private bool _volumeLocked;
     private bool _disposed;
 
     public bool IsOpen => !_disposed && !_handle.IsInvalid && !_handle.IsClosed;
@@ -35,39 +39,46 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
         SafeFileHandle handle,
         string devicePath,
         ushort vendorId,
-        ushort productId)
+        ushort productId,
+        bool volumeLocked)
     {
         _handle = handle;
         DevicePath = devicePath;
         VendorId = vendorId;
         ProductId = productId;
+        _volumeLocked = volumeLocked;
     }
 
     /// <summary>
     /// Scans Windows physical drives and removable drive letters for LeapFrog / LeapStart USB Mass Storage devices.
     /// </summary>
+    [SupportedOSPlatform("windows")]
     public static IReadOnlyList<UsbDeviceDescriptorInfo> DiscoverLeapStartDrives()
     {
-        var found = new List<UsbDeviceDescriptorInfo>();
-        var candidatePaths = new List<string>();
-
-        for (var i = 0; i < 16; i++)
-            candidatePaths.Add($@"\\.\PhysicalDrive{i}");
-
-        foreach (var drive in DriveInfo.GetDrives())
-        {
-            if (drive.DriveType == DriveType.Removable)
-            {
-                var letter = drive.Name.TrimEnd('\\');
-                candidatePaths.Add($@"\\.\{letter}");
-            }
-        }
-
         var seenSerials = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var physicalPaths = Enumerable.Range(0, 16).Select(i => $@"\\.\PhysicalDrive{i}");
+        var found = ScanPaths(physicalPaths, seenSerials);
+        if (found.Count > 0)
+            return found;
+
+        var driveLetterPaths = DriveInfo.GetDrives()
+            .Where(d => d.DriveType == DriveType.Removable)
+            .Select(d => $@"\\.\{d.Name.TrimEnd('\\')}");
+
+        return ScanPaths(driveLetterPaths, seenSerials);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static List<UsbDeviceDescriptorInfo> ScanPaths(
+        IEnumerable<string> candidatePaths,
+        HashSet<string> seenSerials)
+    {
+        var found = new List<UsbDeviceDescriptorInfo>();
 
         foreach (var path in candidatePaths)
         {
-            using var handle = OpenHandle(path, GenericRead | GenericWrite);
+            // Open with desiredAccess=0 so IOCTL_STORAGE_QUERY_PROPERTY succeeds without elevation.
+            using var handle = OpenHandle(path, 0);
             if (handle.IsInvalid)
                 continue;
 
@@ -87,7 +98,9 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
             var family = isHolo ? DeviceFamily.Holo : DeviceFamily.Delo;
             var pid = isHolo
                 ? DeviceFamilyExtensions.LeapStartHoloProductId
-                : DeviceFamilyExtensions.LeapStart2020ProductId;
+                : product.Contains("2020", StringComparison.OrdinalIgnoreCase)
+                    ? DeviceFamilyExtensions.LeapStart2020ProductId
+                    : DeviceFamilyExtensions.LeapStartOriginalProductId;
 
             found.Add(new UsbDeviceDescriptorInfo(
                 VendorId: DeviceFamilyExtensions.LeapFrogVendorId,
@@ -101,7 +114,8 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
         return found;
     }
 
-    public static WindowsScsiPassThroughTransport Open(string? deviceIdOrPath = null)
+    [SupportedOSPlatform("windows")]
+    public static WindowsScsiPassThroughTransport Open(string? deviceIdOrPath = null, Action<string>? log = null)
     {
         var drives = DiscoverLeapStartDrives();
         var match = string.IsNullOrWhiteSpace(deviceIdOrPath)
@@ -113,17 +127,27 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
         if (match is null)
             throw new IOException("No LeapStart Mass Storage drive found via Windows SCSI Pass-Through.");
 
+        log?.Invoke($"USB: WinSCSI opening '{match.ProductName}' at {match.DevicePath}...");
         var handle = OpenHandle(match.DevicePath, GenericRead | GenericWrite);
         if (handle.IsInvalid)
         {
             var err = Marshal.GetLastWin32Error();
             handle.Dispose();
-            throw new IOException($"Failed to open '{match.DevicePath}' (Win32 error {err}). Try running as Administrator if access is denied.");
+            if (err == 5)
+            {
+                throw new IOException(
+                    $"Found '{match.ProductName}' on {match.DevicePath}, but Windows denied raw SCSI pass-through access (Win32 error 5: Access Denied). " +
+                    "Either run Open LeapStart Manager as Administrator (and close LeapFrog Connect), or bind the device (VID_0F63) to WinUSB with Zadig for non-admin direct USB access.");
+            }
+
+            throw new IOException($"Failed to open '{match.DevicePath}' (Win32 error {err}).");
         }
 
-        return new WindowsScsiPassThroughTransport(handle, match.DevicePath, match.VendorId, match.ProductId);
+        var locked = TryLockVolume(handle, log);
+        return new WindowsScsiPassThroughTransport(handle, match.DevicePath, match.VendorId, match.ProductId, locked);
     }
 
+    [SupportedOSPlatform("windows")]
     public async Task<int> ExecuteCdbAsync(
         ReadOnlyMemory<byte> cdb,
         Memory<byte> dataBuffer,
@@ -146,88 +170,167 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
         }
     }
 
+    [SupportedOSPlatform("windows")]
     private int ExecuteCdbCore(
         ReadOnlySpan<byte> cdb,
         Span<byte> dataBuffer,
         ScsiDataDirection direction,
         uint timeoutSeconds)
     {
-        if (cdb.Length is < 1 or > 16)
-            throw new ArgumentOutOfRangeException(nameof(cdb), "CDB length must be 1..16 bytes.");
+        var transferLength = direction == ScsiDataDirection.None ? 0 : dataBuffer.Length;
+        var dataOut = direction == ScsiDataDirection.Out ? (ReadOnlySpan<byte>)dataBuffer : ReadOnlySpan<byte>.Empty;
 
-        var transferArray = direction == ScsiDataDirection.None || dataBuffer.Length == 0
-            ? []
-            : new byte[dataBuffer.Length];
+        var ioBuffer = BuildScsiPassThroughBuffer(
+            cdb,
+            dataOut,
+            transferLength,
+            direction,
+            timeoutSeconds,
+            is64Bit: nint.Size == 8,
+            out var senseOffset,
+            out var dataOffset);
 
-        if (direction == ScsiDataDirection.Out && transferArray.Length > 0)
-            dataBuffer.CopyTo(transferArray);
-
-        var pin = transferArray.Length > 0 ? GCHandle.Alloc(transferArray, GCHandleType.Pinned) : default;
+        var pin = GCHandle.Alloc(ioBuffer, GCHandleType.Pinned);
         try
         {
-            var sptd = new ScsiPassThroughDirectWithBuffer
+            var ptr = pin.AddrOfPinnedObject();
+            var ok = DeviceIoControl(
+                _handle,
+                IoctlScsiPassThrough,
+                ptr,
+                (uint)ioBuffer.Length,
+                ptr,
+                (uint)ioBuffer.Length,
+                out _,
+                nint.Zero);
+
+            if (!ok)
             {
-                Sptd = new ScsiPassThroughDirect
-                {
-                    Length = (ushort)Marshal.SizeOf<ScsiPassThroughDirect>(),
-                    CdbLength = (byte)cdb.Length,
-                    SenseInfoLength = 32,
-                    DataIn = (byte)direction,
-                    DataTransferLength = (uint)transferArray.Length,
-                    TimeOutValue = timeoutSeconds,
-                    DataBuffer = pin.IsAllocated ? pin.AddrOfPinnedObject() : nint.Zero,
-                    SenseInfoOffset = (uint)Marshal.OffsetOf<ScsiPassThroughDirectWithBuffer>(nameof(ScsiPassThroughDirectWithBuffer.SenseBuffer)),
-                    Cdb = new byte[16]
-                },
-                SenseBuffer = new byte[32]
-            };
-
-            cdb.CopyTo(sptd.Sptd.Cdb);
-
-            var structSize = Marshal.SizeOf<ScsiPassThroughDirectWithBuffer>();
-            var nativeBuf = Marshal.AllocHGlobal(structSize);
-            try
-            {
-                Marshal.StructureToPtr(sptd, nativeBuf, fDeleteOld: false);
-
-                var ok = DeviceIoControl(
-                    _handle,
-                    IoctlScsiPassThroughDirect,
-                    nativeBuf,
-                    (uint)structSize,
-                    nativeBuf,
-                    (uint)structSize,
-                    out _,
-                    nint.Zero);
-
-                if (!ok)
-                {
-                    var err = Marshal.GetLastWin32Error();
-                    throw new IOException($"IOCTL_SCSI_PASS_THROUGH_DIRECT failed for CDB 0x{cdb[0]:X2} (Win32 error {err}).");
-                }
-
-                var result = Marshal.PtrToStructure<ScsiPassThroughDirectWithBuffer>(nativeBuf);
-                if (result.Sptd.ScsiStatus != 0)
+                var err = Marshal.GetLastWin32Error();
+                if (err == 5)
                 {
                     throw new IOException(
-                        $"SCSI command 0x{cdb[0]:X2} returned non-zero status 0x{result.Sptd.ScsiStatus:X2}.");
+                        $"IOCTL_SCSI_PASS_THROUGH failed for CDB 0x{cdb[0]:X2} (Win32 error 5: Access Denied). " +
+                        "Windows Defender Controlled Folder Access (Event ID 1127) blocks unsigned apps from raw disk access — " +
+                        "allow OpenLeapStartManager.App.exe in Windows Security > Ransomware protection > Controlled folder access, " +
+                        "or bind VID_0F63 to WinUSB via Zadig.");
                 }
 
-                var transferred = (int)Math.Min(result.Sptd.DataTransferLength, (uint)transferArray.Length);
-                if (direction == ScsiDataDirection.In && transferred > 0)
-                    transferArray.AsSpan(0, transferred).CopyTo(dataBuffer);
+                throw new IOException($"IOCTL_SCSI_PASS_THROUGH failed for CDB 0x{cdb[0]:X2} (Win32 error {err}).");
+            }
 
-                return transferred;
-            }
-            finally
+            var scsiStatus = ioBuffer[2];
+            if (scsiStatus != 0)
             {
-                Marshal.FreeHGlobal(nativeBuf);
+                var senseKey = ioBuffer[senseOffset + 2] & 0x0F;
+                var asc = ioBuffer[senseOffset + 12];
+                var ascq = ioBuffer[senseOffset + 13];
+                throw new ScsiCommandFailedException(
+                    cdb[0],
+                    scsiStatus,
+                    $"SCSI command 0x{cdb[0]:X2} returned non-zero status 0x{scsiStatus:X2} (SenseKey=0x{senseKey:X2}, ASC=0x{asc:X2}, ASCQ=0x{ascq:X2}).");
             }
+
+            var returnedLength = BinaryPrimitives.ReadUInt32LittleEndian(ioBuffer.AsSpan(12, 4));
+            var transferred = (int)Math.Min(returnedLength, (uint)transferLength);
+            if (direction == ScsiDataDirection.In && transferred > 0)
+                ioBuffer.AsSpan(dataOffset, transferred).CopyTo(dataBuffer);
+
+            return transferred;
         }
         finally
         {
-            if (pin.IsAllocated)
-                pin.Free();
+            pin.Free();
+        }
+    }
+
+    /// <summary>
+    /// Builds a buffered Windows SCSI_PASS_THROUGH + sense + data buffer matching &lt;ntddscsi.h&gt;
+    /// alignment for both 64-bit (Length=56, DataBufferOffset=88) and 32-bit (Length=44, DataBufferOffset=80).
+    /// </summary>
+    internal static byte[] BuildScsiPassThroughBuffer(
+        ReadOnlySpan<byte> cdb,
+        ReadOnlySpan<byte> dataOut,
+        int dataTransferLength,
+        ScsiDataDirection direction,
+        uint timeoutSeconds,
+        bool is64Bit,
+        out int senseOffset,
+        out int dataOffset)
+    {
+        if (cdb.Length is < 1 or > 16)
+            throw new ArgumentOutOfRangeException(nameof(cdb), "CDB length must be 1..16 bytes.");
+        if (dataTransferLength < 0)
+            throw new ArgumentOutOfRangeException(nameof(dataTransferLength), "Transfer length cannot be negative.");
+        if (direction == ScsiDataDirection.Out && dataOut.Length < dataTransferLength)
+            throw new ArgumentException("Outbound buffer is smaller than the requested transfer length.", nameof(dataOut));
+
+        var sptLength = is64Bit ? 56 : 44;
+        senseOffset = sptLength;
+        dataOffset = (senseOffset + SenseBufferLength + 7) & ~7;
+
+        var totalLength = Math.Max(dataOffset + dataTransferLength, dataOffset + 16);
+        var buffer = new byte[totalLength];
+
+        BinaryPrimitives.WriteUInt16LittleEndian(buffer.AsSpan(0, 2), (ushort)sptLength);
+        buffer[6] = (byte)cdb.Length;
+        buffer[7] = SenseBufferLength;
+        buffer[8] = (byte)direction;
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(12, 4), (uint)dataTransferLength);
+        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(16, 4), timeoutSeconds);
+
+        if (is64Bit)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(24, 8), (ulong)dataOffset);
+            BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(32, 4), (uint)senseOffset);
+            cdb.CopyTo(buffer.AsSpan(36, cdb.Length));
+        }
+        else
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(20, 4), (uint)dataOffset);
+            BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(24, 4), (uint)senseOffset);
+            cdb.CopyTo(buffer.AsSpan(28, cdb.Length));
+        }
+
+        if (direction == ScsiDataDirection.Out && dataTransferLength > 0)
+            dataOut[..dataTransferLength].CopyTo(buffer.AsSpan(dataOffset, dataTransferLength));
+
+        return buffer;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool TryLockVolume(SafeFileHandle handle, Action<string>? log)
+    {
+        var lastError = 0;
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            if (DeviceIoControl(handle, FsctlLockVolume, nint.Zero, 0, nint.Zero, 0, out _, nint.Zero))
+            {
+                log?.Invoke("USB: WinSCSI volume lock (FSCTL_LOCK_VOLUME) acquired.");
+                return true;
+            }
+
+            lastError = Marshal.GetLastWin32Error();
+            if (lastError is 1 or 5 or 50)
+                break;
+
+            Thread.Sleep(100);
+        }
+
+        log?.Invoke($"USB: WinSCSI FSCTL_LOCK_VOLUME skipped/failed (Win32 error {lastError}); continuing.");
+        return false;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void TryUnlockVolume(SafeFileHandle handle)
+    {
+        try
+        {
+            DeviceIoControl(handle, FsctlUnlockVolume, nint.Zero, 0, nint.Zero, 0, out _, nint.Zero);
+        }
+        catch
+        {
+            // Best-effort volume unlock.
         }
     }
 
@@ -238,6 +341,7 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
                product.Contains("LeapFrog", StringComparison.OrdinalIgnoreCase);
     }
 
+    [SupportedOSPlatform("windows")]
     private static bool TryQueryStorageDeviceDescriptor(
         SafeFileHandle handle,
         out string vendor,
@@ -302,14 +406,21 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
         return Encoding.ASCII.GetString(buffer, offset, end - offset).Trim();
     }
 
+    [SupportedOSPlatform("windows")]
     private static SafeFileHandle OpenHandle(string path, uint desiredAccess) =>
         CreateFileW(path, desiredAccess, FileShareRead | FileShareWrite, nint.Zero, OpenExisting, 0, nint.Zero);
 
+    [SupportedOSPlatform("windows")]
     public ValueTask DisposeAsync()
     {
         if (!_disposed)
         {
             _disposed = true;
+            if (_volumeLocked && !_handle.IsInvalid && !_handle.IsClosed)
+            {
+                TryUnlockVolume(_handle);
+                _volumeLocked = false;
+            }
             _handle.Dispose();
             _ioGate.Dispose();
         }
@@ -343,33 +454,5 @@ public sealed class WindowsScsiPassThroughTransport : IScsiTransport
         public uint PropertyId;
         public uint QueryType;
         public byte AdditionalParameters;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ScsiPassThroughDirect
-    {
-        public ushort Length;
-        public byte ScsiStatus;
-        public byte PathId;
-        public byte TargetId;
-        public byte Lun;
-        public byte CdbLength;
-        public byte SenseInfoLength;
-        public byte DataIn;
-        public uint DataTransferLength;
-        public uint TimeOutValue;
-        public nint DataBuffer;
-        public uint SenseInfoOffset;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
-        public byte[] Cdb;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ScsiPassThroughDirectWithBuffer
-    {
-        public ScsiPassThroughDirect Sptd;
-        public uint Filler;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
-        public byte[] SenseBuffer;
     }
 }

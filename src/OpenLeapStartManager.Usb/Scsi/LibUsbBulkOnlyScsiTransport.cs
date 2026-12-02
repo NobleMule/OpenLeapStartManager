@@ -117,52 +117,54 @@ public sealed class LibUsbBulkOnlyScsiTransport : IScsiTransport
     public static LibUsbBulkOnlyScsiTransport Open(string? serialOrPath = null)
     {
         var context = new UsbContext();
+        IUsbDevice? target = null;
+        var ifaceNum = 0;
+        var claimed = false;
+
         try
         {
-            using var allDevices = context.List();
-            IUsbDevice? target = null;
-
-            foreach (var dev in allDevices)
+            using (var allDevices = context.List())
             {
-                if (dev.VendorId != DeviceFamilyExtensions.LeapFrogVendorId)
-                    continue;
-
-                if (string.IsNullOrWhiteSpace(serialOrPath))
+                foreach (var dev in allDevices)
                 {
-                    target = dev.Clone();
-                    break;
-                }
+                    if (dev.VendorId != DeviceFamilyExtensions.LeapFrogVendorId)
+                        continue;
 
-                if (dev.TryOpen())
-                {
-                    try
+                    if (string.IsNullOrWhiteSpace(serialOrPath))
                     {
-                        var serial = dev.Info.SerialNumber ?? string.Empty;
-                        var path = $"usb://{dev.VendorId:X4}:{dev.ProductId:X4}/{serial}";
-                        if (string.Equals(serial, serialOrPath, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(path, serialOrPath, StringComparison.OrdinalIgnoreCase))
-                        {
-                            target = dev.Clone();
-                            break;
-                        }
+                        target = dev.Clone();
+                        break;
                     }
-                    finally
+
+                    if (dev.TryOpen())
                     {
-                        dev.Close();
+                        try
+                        {
+                            var serial = dev.Info.SerialNumber ?? string.Empty;
+                            var path = $"usb://{dev.VendorId:X4}:{dev.ProductId:X4}/{serial}";
+                            if (string.Equals(serial, serialOrPath, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(path, serialOrPath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                target = dev.Clone();
+                                break;
+                            }
+                        }
+                        finally
+                        {
+                            dev.Close();
+                        }
                     }
                 }
             }
 
             if (target is null)
-            {
-                context.Dispose();
                 throw new IOException("No LeapStart USB device (VID 0x0F63) found.");
-            }
 
             target.Open();
 
             // Locate Mass Storage Bulk-Only interface (class 0x08) and its Bulk IN / Bulk OUT endpoints
-            var (ifaceNum, bulkInId, bulkOutId) = FindMassStorageEndpoints(target);
+            var (foundIface, bulkInId, bulkOutId) = FindMassStorageEndpoints(target);
+            ifaceNum = foundIface;
 
             try
             {
@@ -174,6 +176,7 @@ public sealed class LibUsbBulkOnlyScsiTransport : IScsiTransport
             }
 
             target.ClaimInterface(ifaceNum);
+            claimed = true;
 
             var reader = target.OpenEndpointReader(bulkInId);
             var writer = target.OpenEndpointWriter(bulkOutId);
@@ -193,6 +196,18 @@ public sealed class LibUsbBulkOnlyScsiTransport : IScsiTransport
         }
         catch
         {
+            // Release and dispose target BEFORE context.Dispose() so GC finalization
+            // never runs libusb_unref_device against an already-freed libusb_context.
+            if (target is not null)
+            {
+                if (claimed)
+                {
+                    try { target.ReleaseInterface(ifaceNum); } catch { }
+                }
+                try { target.Close(); } catch { }
+                try { target.Dispose(); } catch { }
+            }
+
             context.Dispose();
             throw;
         }
@@ -287,7 +302,7 @@ public sealed class LibUsbBulkOnlyScsiTransport : IScsiTransport
         }
 
         if (status != UsbBotProtocol.CswStatusPassed)
-            throw new IOException($"SCSI command 0x{cdb[0]:X2} failed with CSW status 0x{status:X2} (residue={residue}).");
+            throw new ScsiCommandFailedException(cdb[0], status, $"SCSI command 0x{cdb[0]:X2} failed with CSW status 0x{status:X2} (residue={residue}).");
 
         return dataTransferred;
     }
