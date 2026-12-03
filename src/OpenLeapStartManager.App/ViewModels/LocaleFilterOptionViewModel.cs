@@ -1,9 +1,15 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using OpenLeapStartManager.Core.Models;
+using OpenLeapStartManager.Core.Services;
 
 namespace OpenLeapStartManager.App.ViewModels;
 
 public sealed record FamilyFilterOption(string DisplayName, DeviceFamily? Family)
+{
+    public override string ToString() => DisplayName;
+}
+
+public sealed record ThemeOption(string DisplayName, AppThemePreference Theme)
 {
     public override string ToString() => DisplayName;
 }

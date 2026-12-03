@@ -27,6 +27,7 @@ foreach ($rid in $Runtimes) {
 
     if ($rid -like "linux-*") {
         Copy-Item (Join-Path $PSScriptRoot "linux\99-leapstart.rules") -Destination $outDir -Force
+        Copy-Item (Join-Path $PSScriptRoot "linux\openleapstartmanager.png") -Destination $outDir -Force
     }
 }
 

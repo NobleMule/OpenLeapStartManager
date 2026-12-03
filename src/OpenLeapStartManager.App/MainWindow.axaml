@@ -5,6 +5,7 @@
         x:Class="OpenLeapStartManager.App.MainWindow"
         x:DataType="vm:MainWindowViewModel"
         Title="Open LeapStart Manager"
+        Icon="/Assets/app-icon.png"
         Width="1180"
         Height="760"
         MinWidth="920"
@@ -357,6 +358,10 @@
                                                     IsEnabled="{Binding !IsBusy}"
                                                     Classes="accent" />
                                         </Grid>
+                                        <CheckBox Content="Remember email &amp; password (encrypted locally)"
+                                                  IsChecked="{Binding RememberCredentials}"
+                                                  IsEnabled="{Binding !IsBusy}"
+                                                  FontSize="12" />
                                         <TextBlock Text="{Binding AuthStatusText}"
                                                    FontSize="11"
                                                    Opacity="0.75"
@@ -456,6 +461,108 @@
                 <Border Margin="0,10,0,0" Padding="12" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888">
                     <ListBox ItemsSource="{Binding DiagnosticLogs}" FontFamily="Consolas,Menlo,monospace" FontSize="12" />
                 </Border>
+            </TabItem>
+
+            <!-- Settings Tab -->
+            <TabItem Header="Settings">
+                <ScrollViewer Margin="0,10,0,0">
+                    <StackPanel Spacing="14" MaxWidth="760" HorizontalAlignment="Left">
+
+                        <!-- Appearance -->
+                        <Border Padding="16" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888" Background="#0A888888">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="Appearance" FontWeight="SemiBold" FontSize="15" />
+                                <TextBlock Text="Choose Light, Dark, or follow your OS setting."
+                                           FontSize="12"
+                                           Opacity="0.75"
+                                           TextWrapping="Wrap" />
+                                <ComboBox Width="220"
+                                          ItemsSource="{Binding ThemeOptions}"
+                                          SelectedItem="{Binding SelectedThemeOption}">
+                                    <ComboBox.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:ThemeOption">
+                                            <TextBlock Text="{Binding DisplayName}" />
+                                        </DataTemplate>
+                                    </ComboBox.ItemTemplate>
+                                </ComboBox>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Offline Archive Folder -->
+                        <Border Padding="16" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888" Background="#0A888888">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="Offline Archive Folder" FontWeight="SemiBold" FontSize="15" />
+                                <TextBlock Text="Where catalog metadata, covers, and downloaded .lf2/.lf3 books are stored. Existing files are not moved automatically when changing folders."
+                                           FontSize="12"
+                                           Opacity="0.75"
+                                           TextWrapping="Wrap" />
+                                <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
+                                    <TextBox Grid.Column="0"
+                                             PlaceholderText="Archive directory path..."
+                                             Text="{Binding CustomArchivePathInput}"
+                                             IsEnabled="{Binding !IsBusy}" />
+                                    <Button Grid.Column="1"
+                                            Content="Browse..."
+                                            Click="OnBrowseArchiveFolderClick"
+                                            IsEnabled="{Binding !IsBusy}" />
+                                    <Button Grid.Column="2"
+                                            Content="Apply"
+                                            Command="{Binding ApplyArchiveFolderCommand}"
+                                            IsEnabled="{Binding !IsBusy}"
+                                            Classes="accent" />
+                                    <Button Grid.Column="3"
+                                            Content="Reset Default"
+                                            Command="{Binding ResetArchiveFolderCommand}"
+                                            IsEnabled="{Binding !IsBusy}" />
+                                </Grid>
+                                <TextBlock Text="{Binding ArchivePathStatusText}"
+                                           FontSize="12"
+                                           Opacity="0.75"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Saved LeapFrog Credentials -->
+                        <Border Padding="16" CornerRadius="8" BorderThickness="1" BorderBrush="#33888888" Background="#0A888888">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="Saved LeapFrog Credentials" FontWeight="SemiBold" FontSize="15" />
+                                <TextBlock Text="Auto-fills the sign-in form on startup. On Windows, passwords are encrypted with Windows DPAPI for your current user account."
+                                           FontSize="12"
+                                           Opacity="0.75"
+                                           TextWrapping="Wrap" />
+                                <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+                                    <TextBox Grid.Column="0"
+                                             PlaceholderText="LeapFrog account email"
+                                             Text="{Binding LoginEmail}"
+                                             IsEnabled="{Binding !IsBusy}" />
+                                    <TextBox Grid.Column="1"
+                                             PlaceholderText="Password"
+                                             Text="{Binding LoginPassword}"
+                                             PasswordChar="•"
+                                             IsEnabled="{Binding !IsBusy}" />
+                                </Grid>
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button Content="Save Credentials"
+                                            Command="{Binding SaveCredentialsCommand}"
+                                            IsEnabled="{Binding !IsBusy}"
+                                            Classes="accent" />
+                                    <Button Content="Clear Saved Credentials"
+                                            Command="{Binding ClearSavedCredentialsCommand}"
+                                            IsEnabled="{Binding HasSavedCredentials}" />
+                                </StackPanel>
+                                <TextBlock Text="{Binding SavedCredentialsStatusText}"
+                                           FontSize="12"
+                                           Opacity="0.75"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Settings Storage Info -->
+                        <TextBlock FontSize="11" Opacity="0.6" TextWrapping="Wrap">
+                            <Run Text="Settings file (persisted across standalone executable updates): " /><Run Text="{Binding SettingsFilePath}" />
+                        </TextBlock>
+                    </StackPanel>
+                </ScrollViewer>
             </TabItem>
         </TabControl>
 

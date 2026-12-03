@@ -12,20 +12,32 @@ namespace OpenLeapStartManager.App.ViewModels;
 public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDisposable
 {
     private readonly HttpClient _httpClient = new(new SocketsHttpHandler { UseCookies = false });
-    private readonly LocalBookArchive _archive;
-    private readonly CatalogSyncService _catalogSync;
+    private LocalBookArchive _archive;
+    private CatalogSyncService _catalogSync;
     private readonly LeapFrogUpdateChecker _updateChecker;
     private readonly LeapFrogAuthClient _authClient;
     private readonly IDeviceTransport _transport;
+    private readonly AppSettingsStore _settingsStore;
+    private readonly Action<AppThemePreference>? _onThemeChanged;
     private readonly BatchSyncQueue _queue = new();
     private readonly BatchExecutionPipeline _pipeline;
 
+    private AppSettings _settings;
+    private bool _initializingSettings;
     private IReadOnlyList<BookPackage> _allCatalogBooks = [];
     private CancellationTokenSource? _activeOperationCts;
     private bool _localeFiltersInitialized;
     private bool _suppressFilterRebuild;
 
     private static readonly FamilyFilterOption AllDevicesFilterOption = new("All Devices", null);
+    private static readonly ThemeOption SystemThemeOption = new("System (Follow OS)", AppThemePreference.System);
+
+    public IReadOnlyList<ThemeOption> ThemeOptions { get; } =
+    [
+        SystemThemeOption,
+        new("Light", AppThemePreference.Light),
+        new("Dark", AppThemePreference.Dark)
+    ];
 
     public StorageBarViewModel StorageBar { get; } = new();
 
@@ -78,6 +90,12 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     [ObservableProperty] private string _selectedLibraryCategoryFilter = CatalogMetadataHelper.AllCategoriesOption;
     [ObservableProperty] private string _devicePaneHeaderText = "On Device (check to remove)";
     [ObservableProperty] private string _libraryPaneHeaderText = "Local Library (check to install)";
+    [ObservableProperty] private ThemeOption _selectedThemeOption = SystemThemeOption;
+    [ObservableProperty] private string _customArchivePathInput = string.Empty;
+    [ObservableProperty] private string _archivePathStatusText = string.Empty;
+    [ObservableProperty] private bool _rememberCredentials;
+    [ObservableProperty] private bool _hasSavedCredentials;
+    [ObservableProperty] private string _savedCredentialsStatusText = "No saved LeapFrog credentials.";
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsBookDetailsOpen))]
     private BookItemViewModel? _selectedDetailsBook;
@@ -85,22 +103,66 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     public bool IsBookDetailsOpen => SelectedDetailsBook is not null;
 
     public string ArchiveFolderPath => _archive.ArchiveRootPath;
+    public string SettingsFilePath => _settingsStore.SettingsFilePath;
+    public string DefaultArchiveFolderPath => LocalBookArchive.GetDefaultArchiveRootPath();
 
     public MainWindowViewModel(
         LocalBookArchive? archive = null,
-        IDeviceTransport? transport = null)
+        IDeviceTransport? transport = null,
+        AppSettingsStore? settingsStore = null,
+        Action<AppThemePreference>? onThemeChanged = null)
     {
         _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", LeapFrogEndpoints.DefaultUserAgent);
-        _archive = archive ?? new LocalBookArchive();
+        _settingsStore = settingsStore ?? new AppSettingsStore();
+        _onThemeChanged = onThemeChanged;
+        _settings = _settingsStore.Load();
+
+        _archive = archive ?? (!string.IsNullOrWhiteSpace(_settings.CustomArchiveFolderPath)
+            ? new LocalBookArchive(_settings.CustomArchiveFolderPath)
+            : new LocalBookArchive());
         _catalogSync = new CatalogSyncService(_httpClient, _archive);
         _updateChecker = new LeapFrogUpdateChecker(_httpClient);
         _authClient = new LeapFrogAuthClient(_httpClient);
         _transport = transport ?? new LeapStartDeviceTransport(log: AppendLog);
         _pipeline = new BatchExecutionPipeline(_transport);
 
+        _initializingSettings = true;
+        try
+        {
+            SelectedThemeOption = ThemeOptions.FirstOrDefault(t => t.Theme == _settings.Theme) ?? SystemThemeOption;
+            CustomArchivePathInput = _archive.ArchiveRootPath;
+
+            var savedEmail = _settings.SavedLoginEmail?.Trim();
+            if (!string.IsNullOrWhiteSpace(savedEmail))
+                LoginEmail = savedEmail;
+
+            var decryptedPassword = AppSettingsStore.UnprotectPassword(_settings.ProtectedLoginPassword);
+            if (!string.IsNullOrEmpty(decryptedPassword))
+                LoginPassword = decryptedPassword;
+
+            HasSavedCredentials = !string.IsNullOrWhiteSpace(savedEmail) || !string.IsNullOrEmpty(decryptedPassword);
+            RememberCredentials = HasSavedCredentials;
+            UpdateSettingsStatusTexts();
+        }
+        finally
+        {
+            _initializingSettings = false;
+        }
+
         _queue.QueueChanged += (_, _) => RefreshQueueIndicators();
         StorageBar.Update(null, _queue.Projection);
         _ = LoadLocalCatalogAsync();
+    }
+
+    partial void OnSelectedThemeOptionChanged(ThemeOption value)
+    {
+        if (_initializingSettings || value is null)
+            return;
+
+        _settings = _settings with { Theme = value.Theme };
+        PersistSettings();
+        _onThemeChanged?.Invoke(value.Theme);
+        StatusMessage = $"Theme changed to {value.DisplayName}.";
     }
 
     partial void OnDeviceSearchTextChanged(string value) => RebuildDeviceAndLibraryLists();
@@ -384,7 +446,32 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             var ct = _activeOperationCts!.Token;
             var session = await _authClient.SignInAsync(email, password, ct);
 
-            LoginPassword = string.Empty;
+            if (RememberCredentials)
+            {
+                _settings = _settings with
+                {
+                    SavedLoginEmail = email,
+                    ProtectedLoginPassword = AppSettingsStore.ProtectPassword(password)
+                };
+                PersistSettings();
+                HasSavedCredentials = true;
+            }
+            else
+            {
+                LoginPassword = string.Empty;
+                if (HasSavedCredentials)
+                {
+                    _settings = _settings with
+                    {
+                        SavedLoginEmail = null,
+                        ProtectedLoginPassword = null
+                    };
+                    PersistSettings();
+                    HasSavedCredentials = false;
+                }
+            }
+            UpdateSettingsStatusTexts();
+
             IsSignedIn = true;
             SignedInEmail = session.Email;
             AuthStatusText = $"Signed in as {session.Email} · CloudFront download session active";
@@ -415,10 +502,145 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         _authClient.SignOut();
         IsSignedIn = false;
         SignedInEmail = string.Empty;
-        LoginPassword = string.Empty;
+        if (!RememberCredentials && !HasSavedCredentials)
+            LoginPassword = string.Empty;
         AuthStatusText = "Signed out. Sign in with your LeapFrog account to download books directly.";
         StatusMessage = "Signed out of LeapFrog.";
         AppendLog("Signed out of LeapFrog session.");
+    }
+
+    [RelayCommand]
+    private async Task ApplyArchiveFolderAsync()
+    {
+        if (IsBusy) return;
+
+        var rawInput = CustomArchivePathInput.Trim();
+        string targetPath;
+        try
+        {
+            targetPath = string.IsNullOrWhiteSpace(rawInput)
+                ? DefaultArchiveFolderPath
+                : Path.GetFullPath(rawInput);
+
+            Directory.CreateDirectory(targetPath);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Invalid archive folder: {ex.Message}";
+            ArchivePathStatusText = StatusMessage;
+            AppendLog(StatusMessage);
+            return;
+        }
+
+        _archive = new LocalBookArchive(targetPath);
+        _catalogSync = new CatalogSyncService(_httpClient, _archive);
+        OnPropertyChanged(nameof(ArchiveFolderPath));
+
+        _settings = _settings with
+        {
+            CustomArchiveFolderPath = string.Equals(targetPath, DefaultArchiveFolderPath, StringComparison.OrdinalIgnoreCase)
+                ? null
+                : targetPath
+        };
+        PersistSettings();
+
+        CustomArchivePathInput = _archive.ArchiveRootPath;
+        UpdateSettingsStatusTexts();
+
+        _localeFiltersInitialized = false;
+        await LoadLocalCatalogAsync();
+        StatusMessage = $"Archive folder updated to {_archive.ArchiveRootPath}.";
+        AppendLog(StatusMessage);
+    }
+
+    [RelayCommand]
+    private Task ResetArchiveFolderAsync()
+    {
+        CustomArchivePathInput = DefaultArchiveFolderPath;
+        return ApplyArchiveFolderAsync();
+    }
+
+    public Task SetArchiveFolderFromPickerAsync(string folderPath)
+    {
+        CustomArchivePathInput = folderPath;
+        return ApplyArchiveFolderAsync();
+    }
+
+    [RelayCommand]
+    private void SaveCredentials()
+    {
+        var email = LoginEmail.Trim();
+        var password = LoginPassword;
+        if (string.IsNullOrWhiteSpace(email) || string.IsNullOrEmpty(password))
+        {
+            StatusMessage = "Enter both your LeapFrog email and password before saving.";
+            SavedCredentialsStatusText = StatusMessage;
+            return;
+        }
+
+        _settings = _settings with
+        {
+            SavedLoginEmail = email,
+            ProtectedLoginPassword = AppSettingsStore.ProtectPassword(password)
+        };
+        PersistSettings();
+
+        LoginEmail = email;
+        RememberCredentials = true;
+        HasSavedCredentials = true;
+        UpdateSettingsStatusTexts();
+        StatusMessage = "LeapFrog credentials saved securely for auto-fill.";
+        AppendLog($"Saved encrypted LeapFrog credentials for {email}.");
+    }
+
+    [RelayCommand]
+    private void ClearSavedCredentials()
+    {
+        _settings = _settings with
+        {
+            SavedLoginEmail = null,
+            ProtectedLoginPassword = null
+        };
+        PersistSettings();
+
+        RememberCredentials = false;
+        HasSavedCredentials = false;
+        LoginEmail = string.Empty;
+        LoginPassword = string.Empty;
+        UpdateSettingsStatusTexts();
+        StatusMessage = "Saved LeapFrog credentials cleared.";
+        AppendLog("Cleared saved LeapFrog credentials.");
+    }
+
+    private void PersistSettings()
+    {
+        try
+        {
+            _settingsStore.Save(_settings);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Settings save error: {ex.Message}");
+        }
+    }
+
+    private void UpdateSettingsStatusTexts()
+    {
+        ArchivePathStatusText = string.Equals(_archive.ArchiveRootPath, DefaultArchiveFolderPath, StringComparison.OrdinalIgnoreCase)
+            ? $"Using default folder: {_archive.ArchiveRootPath}"
+            : $"Using custom folder: {_archive.ArchiveRootPath}";
+
+        if (HasSavedCredentials)
+        {
+            var protectionKind = OperatingSystem.IsWindows() ? "Windows DPAPI" : "local AES-GCM";
+            SavedCredentialsStatusText = !string.IsNullOrWhiteSpace(_settings.SavedLoginEmail)
+                ? $"Saved credentials for {_settings.SavedLoginEmail} (password encrypted with {protectionKind})."
+                : $"Saved password stored securely with {protectionKind}.";
+        }
+        else
+        {
+            SavedCredentialsStatusText = "No saved LeapFrog credentials.";
+        }
     }
 
     [RelayCommand]

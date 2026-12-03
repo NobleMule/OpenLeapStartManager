@@ -23,6 +23,7 @@ for RID in "${RUNTIMES[@]}"; do
 
   if [[ "$RID" == linux-* ]]; then
     cp "$SCRIPT_DIR/linux/99-leapstart.rules" "$OUT_DIR/"
+    cp "$SCRIPT_DIR/linux/openleapstartmanager.png" "$OUT_DIR/"
   fi
 
   if [[ "$RID" == osx-* ]]; then
@@ -30,6 +31,7 @@ for RID in "${RUNTIMES[@]}"; do
     rm -rf "$APP_BUNDLE"
     mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
     cp "$SCRIPT_DIR/macos/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+    cp "$SCRIPT_DIR/macos/app-icon.icns" "$APP_BUNDLE/Contents/Resources/app-icon.icns"
     cp -R "$OUT_DIR/"* "$APP_BUNDLE/Contents/MacOS/"
     chmod +x "$APP_BUNDLE/Contents/MacOS/OpenLeapStartManager.App"
     echo "Created macOS bundle: $APP_BUNDLE"
